@@ -149,3 +149,5 @@ export function on<T>(name: string, fn: (data: T) => void) {
   }
 }
 export const submitQuick = (text: string) => invoke('quick_task', { text })
+export const setCompactMode = (compact: boolean) =>
+  native ? invoke<void>('set_compact_mode', { compact }).catch(() => {}) : Promise.resolve()

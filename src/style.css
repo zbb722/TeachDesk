@@ -947,7 +947,9 @@ kbd {
   flex-direction: column;
   gap: 4px;
   box-shadow: 8px 0 32px rgba(0, 0, 0, 0.16);
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
   transform: translateX(-100%);
   transition: transform 0.24s cubic-bezier(0.2, 0, 0, 1);
   will-change: transform;
@@ -963,14 +965,14 @@ kbd {
   justify-content: flex-end;
   height: 44px;
   min-height: 44px;
-  margin: 0 -12px 6px;
-  padding: 0 12px;
+  margin: 0 0 6px;
+  padding: 0;
   flex: none;
   user-select: none;
 }
 
 .drawer.mac .drawer-top {
-  padding-left: 78px;
+  padding-left: 66px;
 }
 
 .drawer-nav {
@@ -1150,6 +1152,152 @@ pre {
   border-radius: 12px;
   padding: 14px;
   color: var(--ink-soft);
+}
+
+/* Compact always-on-top mini execution HUD */
+.mini-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  background: var(--bg);
+  color: var(--ink);
+  overflow: hidden;
+  user-select: none;
+}
+
+.mini-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+.mini-bar.mac {
+  padding-left: 76px;
+}
+
+.mini-title {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.mini-timer {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--subtle);
+  flex: none;
+}
+
+.mini-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.mini-dot.live {
+  background: var(--ok-dot);
+  animation: mini-pulse 1.5s ease-in-out infinite;
+}
+
+.mini-dot.rec {
+  background: var(--danger);
+  animation: mini-pulse 1.1s ease-in-out infinite;
+}
+
+.mini-dot.wait {
+  background: var(--accent);
+}
+
+.mini-body {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mini-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.mini-status span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mini-sub {
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.mini-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.mini-actions button {
+  font-size: 12.5px;
+  min-height: 30px;
+  padding: 4px 11px;
+}
+
+.mini-bar button.icon {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+}
+
+.spin {
+  animation: mini-spin 1s linear infinite;
+  color: var(--accent);
+}
+
+@keyframes mini-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mini-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.85);
+  }
 }
 
 @media (max-width: 720px) {

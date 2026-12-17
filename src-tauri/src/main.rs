@@ -17,16 +17,74 @@ use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBui
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 type Res<T> = Result<T, String>;
+struct SavedBounds {
+    pos: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    maximized: bool,
+}
 struct Store {
     db: Mutex<Connection>,
     stop: AtomicU64,
     shortcuts: bool,
     connection: Mutex<Option<desktop::Session>>,
     key: Mutex<String>,
+    saved_bounds: Mutex<Option<SavedBounds>>,
 }
 fn main_only(window: &WebviewWindow) -> Res<()> {
     if window.label() != "main" {
         return Err("仅限主窗口".into());
+    }
+    Ok(())
+}
+#[tauri::command]
+fn set_compact_mode(window: WebviewWindow, state: State<Store>, compact: bool) -> Res<()> {
+    main_only(&window)?;
+    if window.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
+    let mut saved = state.saved_bounds.lock().unwrap();
+    if compact {
+        if saved.is_none() {
+            let maximized = window.is_maximized().unwrap_or(false);
+            if maximized {
+                let _ = window.unmaximize();
+            }
+            if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+                *saved = Some(SavedBounds {
+                    pos,
+                    size,
+                    maximized,
+                });
+            }
+        }
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(320.0, 124.0)));
+        let compact_w = 380.0_f64;
+        let compact_h = 156.0_f64;
+        let _ = window.set_size(tauri::LogicalSize::new(compact_w, compact_h));
+        if let Ok(Some(mon)) = window.current_monitor() {
+            let scale = mon.scale_factor();
+            let area = mon.work_area();
+            let margin = (20.0 * scale) as i32;
+            let phys_w = (compact_w * scale) as i32;
+            let phys_h = (compact_h * scale) as i32;
+            let x = area.position.x + area.size.width as i32 - phys_w - margin;
+            let y = area.position.y + area.size.height as i32 - phys_h - margin;
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                x.max(area.position.x),
+                y.max(area.position.y),
+            ));
+        }
+        let _ = window.set_always_on_top(true);
+    } else {
+        let _ = window.set_always_on_top(false);
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(850.0, 600.0)));
+        if let Some(b) = saved.take() {
+            let _ = window.set_size(b.size);
+            let _ = window.set_position(b.pos);
+            if b.maximized {
+                let _ = window.maximize();
+            }
+        }
     }
     Ok(())
 }
@@ -205,6 +263,7 @@ fn main() {
                 shortcuts,
                 key: Mutex::new(saved_key),
                 connection: Mutex::new(None),
+                saved_bounds: Mutex::new(None),
             });
             let quick_win =
                 WebviewWindowBuilder::new(app, "quick", WebviewUrl::App("index.html".into()))
@@ -240,6 +299,7 @@ fn main() {
             show_quick,
             quick_task,
             set_key,
+            set_compact_mode,
             desktop::windows,
             desktop::desktop,
             desktop::record,

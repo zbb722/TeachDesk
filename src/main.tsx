@@ -31,6 +31,9 @@ import {
   Moon,
   Monitor,
   Globe,
+  Loader2,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react'
 import {
   project,
@@ -219,6 +222,9 @@ function App({ status }: { status: Status }) {
   const [message, setMessage] = useState('')
   const [withContext, include] = useState(false)
   const [done, setDone] = useState('')
+  const [activeRun, setActiveRun] = useState(false)
+  const [miniDismissed, setMiniDismissed] = useState(false)
+  const [elapsed, setElapsed] = useState(0)
   const seq = useRef(0)
   const timeout = useRef<number>(0)
   const winWrap = useRef<HTMLDivElement>(null)
@@ -237,6 +243,22 @@ function App({ status }: { status: Status }) {
   const selectedSkill = availableSkills.find((s) => s.id === skillRef)
   const locked = !!job || busy || recording
   const frozen = locked || !!draft || !!demo.length
+  const canMini = !!job || recording || (activeRun && busy)
+  const shouldCompact = api.native && !miniDismissed && canMini
+
+  useEffect(() => {
+    void api.setCompactMode(shouldCompact)
+  }, [shouldCompact])
+
+  useEffect(() => {
+    if (!busy && !recording) {
+      setElapsed(0)
+      return
+    }
+    setElapsed(0)
+    const id = window.setInterval(() => setElapsed((n) => n + 1), 1000)
+    return () => clearInterval(id)
+  }, [busy, recording, waiting])
 
   const refresh = () =>
     api
@@ -354,6 +376,8 @@ function App({ status }: { status: Status }) {
 
   function cancel() {
     setMenu(false)
+    setActiveRun(false)
+    setMiniDismissed(false)
     seq.current++
     if (recording) {
       setRecording(false)
@@ -453,6 +477,7 @@ function App({ status }: { status: Status }) {
       if (token === seq.current) {
         setBusy(false)
         setWaiting('')
+        setActiveRun(false)
       }
     }
   }
@@ -624,6 +649,8 @@ function App({ status }: { status: Status }) {
         notify('请先在设置中开启「允许读屏」')
         return
       }
+      setActiveRun(true)
+      setMiniDismissed(false)
       void work(connected ? '分析任务' : '连接 DSH', async (token) => {
         if (globalMode && !connected) {
           await api.desktop('connect_global', p.id)
@@ -650,6 +677,7 @@ function App({ status }: { status: Status }) {
   function queue(title: string, steps: Step[]) {
     if (!connected || (!globalMode && !target)) throw Error('请先在左上角连接目标窗口或开启全局模式')
     const safe = validate(steps)
+    setMiniDismissed(false)
     setPage(0)
     setDrawer(false)
     setDone('')
@@ -697,6 +725,7 @@ function App({ status }: { status: Status }) {
       return
     }
     const recTarget = globalMode ? undefined : target
+    if (!recording) setMiniDismissed(false)
     void work(recording ? '结束示范' : '开始示范', async (id) => {
       if (!recording) {
         const buttons = globalMode ? [] : await scanButtons()
@@ -770,6 +799,95 @@ function App({ status }: { status: Status }) {
 
   const contextPreview =
     showContext && cloud && connected && target ? context(p, task, target, [], selectedSkill) : undefined
+
+  if (shouldCompact) {
+    const stepNo = job ? job.history.length + 1 : 1
+    const targetName = target?.name || (globalMode ? '自动模式' : 'TeachDesk')
+    return (
+      <div className="mini-shell">
+        <header className={'mini-bar' + (isMacNative ? ' mac' : '')} data-tauri-drag-region>
+          <span className={'mini-dot ' + (recording ? 'rec' : busy ? 'live' : 'wait')} />
+          {target?.icon && <img className="app-icon" src={target.icon} alt="" />}
+          <span className="mini-title" data-tauri-drag-region>
+            {targetName}
+          </span>
+          {(busy || recording) && <span className="mini-timer">{elapsed}s</span>}
+          <button
+            className="flat icon"
+            title="展开主窗口"
+            aria-label="展开主窗口"
+            onClick={() => setMiniDismissed(true)}
+          >
+            <Maximize2 />
+          </button>
+        </header>
+
+        <div className="mini-body">
+          {recording ? (
+            <>
+              <div className="mini-status">
+                <span>正在录制 · 已录 {demo.length}/20 步</span>
+              </div>
+              <div className="mini-sub">
+                {demo.length > 0 ? '最新：' + describe(demo[demo.length - 1], true) : '请切到目标应用直接操作…'}
+              </div>
+              <div className="mini-actions">
+                <button className="stop" onClick={cancel}>
+                  取消
+                </button>
+                <button className="primary" disabled={busy} onClick={toggleRecord}>
+                  <CircleStop />
+                  结束录制
+                </button>
+              </div>
+            </>
+          ) : busy ? (
+            <>
+              <div className="mini-status">
+                <Loader2 className="spin" />
+                <span>{waiting || '正在执行'}…</span>
+              </div>
+              <div className="mini-sub">
+                {job ? `第 ${stepNo} 步 · ${describe(job.steps[0], true)}` : task || '准备执行任务'}
+              </div>
+              <div className="mini-actions">
+                <button className="stop" onClick={cancel}>
+                  <CircleStop />
+                  停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
+                </button>
+              </div>
+            </>
+          ) : job ? (
+            <>
+              <div className="mini-status">
+                <span>
+                  {job.paused ? '已暂停' : `第 ${stepNo} 步`} · {describe(job.steps[0], true)}
+                </span>
+              </div>
+              <div className="mini-sub">{job.reason}</div>
+              <div className="mini-actions">
+                <button className="stop" onClick={cancel}>
+                  停止
+                </button>
+                <button onClick={() => setJob({ ...job, paused: !job.paused })}>
+                  {job.paused ? '继续' : '暂停'}
+                </button>
+                {!autoRun && (
+                  <button disabled={job.paused} onClick={() => approve(true)}>
+                    <Zap />
+                    连续
+                  </button>
+                )}
+                <button className="primary" disabled={job.paused} onClick={() => approve(false)}>
+                  确认
+                </button>
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="canvas">
@@ -926,10 +1044,22 @@ function App({ status }: { status: Status }) {
         <div className="grow" />
 
         {locked && (
-          <button className="stop" onClick={cancel} title="停止">
-            <CircleStop />
-            停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
-          </button>
+          <>
+            {api.native && canMini && (
+              <button
+                className="flat icon"
+                title="切换为置顶小窗"
+                aria-label="切换为置顶小窗"
+                onClick={() => setMiniDismissed(false)}
+              >
+                <Minimize2 />
+              </button>
+            )}
+            <button className="stop" onClick={cancel} title="停止">
+              <CircleStop />
+              停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
+            </button>
+          </>
         )}
       </header>
 

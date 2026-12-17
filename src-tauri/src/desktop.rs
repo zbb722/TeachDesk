@@ -816,6 +816,7 @@ fn dsh_permissions() {
         shortcuts: false,
         key: Mutex::new(String::new()),
         connection: Mutex::new(None),
+        saved_bounds: Mutex::new(None),
     };
     let mut session = Session::open(&state, 0).unwrap();
     let permissions = session.check(&state, 0).unwrap();
@@ -853,6 +854,7 @@ fn disposable_window() {
         shortcuts: false,
         key: Mutex::new(String::new()),
         connection: Mutex::new(None),
+        saved_bounds: Mutex::new(None),
     };
     let ws = json!({"current":"test","projects":[{"id":"test","allowed":target.bundle}]});
     let sql = state.db.lock().unwrap();
