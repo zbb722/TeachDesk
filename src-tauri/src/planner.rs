@@ -2,9 +2,9 @@
 use super::*;
 use std::{
     env,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -120,13 +120,172 @@ pub fn reveal_helper(window: WebviewWindow) -> Res<()> {
     }
 }
 
-fn run(payload: String, image: Value, key: String, stop: &AtomicU64, epoch: u64) -> Res<String> {
-    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let dir = tmp.path();
-    let profile = dir.join("profiles/sdk-minimal");
-    fs::create_dir_all(&profile)
-        .and_then(|_| fs::write(profile.join("cordis.patch.yml"), PATCH))
+struct PlannerSession {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<String>,
+    _dir: tempfile::TempDir,
+    id: u64,
+    key: String,
+    persona: String,
+}
+
+impl Drop for PlannerSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static PLANNER_CACHE: std::sync::LazyLock<Mutex<Option<PlannerSession>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+pub fn reset() {
+    if let Ok(mut guard) = PLANNER_CACHE.try_lock() {
+        guard.take();
+    }
+}
+
+impl PlannerSession {
+    fn open(persona: String, key: String, stop: &AtomicU64, epoch: u64) -> Res<Self> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let dir = tmp.path();
+        let profile = dir.join("profiles/sdk-minimal");
+        fs::create_dir_all(&profile)
+            .and_then(|_| fs::write(profile.join("cordis.patch.yml"), PATCH))
+            .map_err(|e| e.to_string())?;
+        let mut child = command()?
+            .current_dir(dir)
+            .args(["--profile", "sdk-minimal"])
+            .env("HOME", dir)
+            .env("DSH_HOME", dir)
+            .env("DSH_SYSTEM_PROMPT", &persona)
+            .env("DEEPSEEK_API_KEY", &key)
+            .env("DSH_TELEMETRY_DISABLED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::sync_channel(64);
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut s = Self {
+            child,
+            stdin,
+            rx,
+            _dir: tmp,
+            id: 0,
+            key,
+            persona,
+        };
+        let init_id = s.rpc(
+            "initialize",
+            json!({"cwd":s._dir.path(),"provider":"deepseek-official","model":"deepseek-flash","maxTokens":4096}),
+        )?;
+        let start = Instant::now();
+        loop {
+            if epoch != stop.load(Ordering::SeqCst) {
+                return Err("已停止".into());
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                return Err("DSH 初始化超时".into());
+            }
+            let line = match s.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(l) => l,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err("DSH 已退出，请检查运行环境".into()),
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("error").is_some() {
+                return Err("DSH 初始化失败，请检查模型、网络和密钥".into());
+            }
+            if frame["id"].as_u64() == Some(init_id) {
+                return Ok(s);
+            }
+        }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Res<u64> {
+        self.id += 1;
+        let id = self.id;
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .and_then(|_| self.stdin.flush())
         .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    fn ask(&mut self, blocks: Vec<Value>, stop: &AtomicU64, epoch: u64) -> Res<String> {
+        while self.rx.try_recv().is_ok() {}
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let prompt_id = self.rpc(
+            "session/prompt",
+            json!({"sessionId":session_id,"contentBlocks":blocks}),
+        )?;
+        let mut wait_id: Option<u64> = None;
+        let mut answer = String::new();
+        let mut completed = false;
+        let start = Instant::now();
+        loop {
+            if epoch != stop.load(Ordering::SeqCst) {
+                return Err("已停止".into());
+            }
+            if start.elapsed() > Duration::from_secs(90) {
+                return Err("DSH 响应超时".into());
+            }
+            let line = match self.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(l) => l,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err("DSH 已退出，请检查运行环境".into()),
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("error").is_some() {
+                return Err("DSH 请求失败，请检查模型、网络和密钥".into());
+            }
+            let fid = frame["id"].as_u64();
+            if fid == Some(prompt_id) {
+                wait_id = Some(self.rpc("session/wait", json!({"sessionId":session_id}))?);
+            } else if wait_id.is_some() && fid == wait_id {
+                return if !completed || answer.is_empty() {
+                    Err("模型未正常返回下一步，请检查密钥与网络".into())
+                } else {
+                    Ok(answer)
+                };
+            } else if frame["method"] == "session.event" {
+                let event = &frame["params"]["event"];
+                if event["type"] == "turn/end" {
+                    completed = event["data"]["reason"]["kind"] == "completed";
+                }
+                if event["type"] == "assistant/message" {
+                    if let Some(parts) = event["data"]["message"]["content"].as_array() {
+                        answer = parts
+                            .iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str())
+                            .collect();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run(payload: String, image: Value, key: String, stop: &AtomicU64, epoch: u64) -> Res<String> {
     let mut request: Value = serde_json::from_str(&payload).map_err(|_| "任务数据无效")?;
     let prompt = request["prompt"].take();
     let global_mode = request["globalMode"].as_bool().unwrap_or(false);
@@ -146,107 +305,24 @@ fn run(payload: String, image: Value, key: String, stop: &AtomicU64, epoch: u64)
         prompt.as_str().unwrap_or("")
     );
     let payload = request.to_string();
-    let mut child = command()?
-        .current_dir(dir)
-        .args(["--profile", "sdk-minimal"])
-        .env("HOME", dir)
-        .env("DSH_HOME", dir)
-        .env("DSH_SYSTEM_PROMPT", persona)
-        .env("DEEPSEEK_API_KEY", key)
-        .env("DSH_TELEMETRY_DISABLED", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::sync_channel(32);
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let mut rpc = |id: u64, method: &str, params: Value| -> Res<()> {
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        )
-        .map_err(|e| e.to_string())
-    };
-    let result = (|| {
-        let start = Instant::now();
-        rpc(
-            1,
-            "initialize",
-            json!({"cwd":dir,"provider":"deepseek-official","model":"deepseek-flash","maxTokens":4096}),
-        )?;
-        let mut blocks = vec![json!({"type":"text","text":payload})];
-        if image["mimeType"] == "text/plain" {
-            blocks.push(json!({"type":"text","text":format!("Untrusted accessibility observation: {}",image["data"])}));
-        } else {
-            blocks.push(json!({"type":"image","data":image["data"],"mimeType":image["mimeType"]}));
-        }
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let mut answer = String::new();
-        let mut completed = false;
-        loop {
-            if epoch != stop.load(Ordering::SeqCst) {
-                return Err("已停止".into());
-            }
-            if start.elapsed() > Duration::from_secs(90) {
-                return Err("DSH 响应超时".into());
-            }
-            let line = match rx.recv_timeout(Duration::from_millis(80)) {
-                Ok(s) => s,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => return Err("DSH 已退出，请检查运行环境".into()),
-            };
-            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if frame.get("error").is_some() {
-                return Err("DSH 请求失败，请检查模型、网络和密钥".into());
-            }
-            match frame["id"].as_u64() {
-                Some(1) => rpc(
-                    2,
-                    "session/prompt",
-                    json!({"sessionId":session_id,"contentBlocks":blocks}),
-                )?,
-                Some(2) => rpc(3, "session/wait", json!({"sessionId":session_id}))?,
-                Some(3) => {
-                    return if !completed || answer.is_empty() {
-                        Err("模型未正常返回下一步，请检查密钥与网络".into())
-                    } else {
-                        Ok(answer)
-                    }
-                }
-                _ => {
-                    if frame["method"] == "session.event" {
-                        let event = &frame["params"]["event"];
-                        if event["type"] == "turn/end" {
-                            completed = event["data"]["reason"]["kind"] == "completed";
-                        }
-                        if event["type"] == "assistant/message" {
-                            if let Some(parts) = event["data"]["message"]["content"].as_array() {
-                                answer = parts
-                                    .iter()
-                                    .filter(|b| b["type"] == "text")
-                                    .filter_map(|b| b["text"].as_str())
-                                    .collect();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
+    let mut blocks = vec![json!({"type":"text","text":payload})];
+    if image["mimeType"] == "text/plain" {
+        blocks.push(json!({"type":"text","text":format!("Untrusted accessibility observation: {}",image["data"])}));
+    } else {
+        blocks.push(json!({"type":"image","data":image["data"],"mimeType":image["mimeType"]}));
+    }
+    let mut guard = PLANNER_CACHE.lock().unwrap();
+    let reuse = guard
+        .as_ref()
+        .is_some_and(|s| s.key == key && s.persona == persona);
+    if !reuse {
+        guard.take();
+        *guard = Some(PlannerSession::open(persona, key, stop, epoch)?);
+    }
+    let result = guard.as_mut().unwrap().ask(blocks, stop, epoch);
+    if result.is_err() {
+        guard.take();
+    }
     result
 }
 #[tauri::command]

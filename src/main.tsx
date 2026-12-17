@@ -345,6 +345,7 @@ function App({ status }: { status: Status }) {
     setFrame(undefined)
     chooseSkill('')
     setJob(undefined)
+    if (globalMode) setTarget(undefined)
     if (api.native) void api.desktop('disconnect', p.id).catch(() => {})
   }
 
@@ -539,7 +540,7 @@ function App({ status }: { status: Status }) {
     const activeName = targetRef.current?.name || '全局模式'
     patch({}, activeName, '已批准并派发 · ' + describe(step, true))
     setWaiting('正在观察窗口…')
-    await new Promise((resolve) => setTimeout(resolve, 550))
+    await new Promise((resolve) => setTimeout(resolve, 250))
     if (token !== seq.current) return
     const shot = await observe(token)
     const history = [...currentJob.history, step]
@@ -571,8 +572,9 @@ function App({ status }: { status: Status }) {
       return
     }
     setWaiting('正在判断下一步…')
-    const liveWins = globalMode ? await api.windows().catch(() => choices) : undefined
-    if (liveWins) setChoices(liveWins)
+    const needWins = globalMode && (!history.length || !targetRef.current || history[history.length - 1]?.kind === 'switch')
+    const liveWins = needWins ? await api.windows().catch(() => choices) : globalMode ? choices : undefined
+    if (needWins && liveWins) setChoices(liveWins)
     const raw = await api.plan(
       context(p, title, targetRef.current, history, selectedSkill, {
         globalMode,
@@ -1108,7 +1110,7 @@ function App({ status }: { status: Status }) {
                 <section className="step-card">
                   <div className="row split">
                     <span className="step-meta">
-                      {job.paused ? '已暂停' : `第 ${job.history.length + 1} 步 · ${target?.name}`}
+                      {job.paused ? '已暂停' : `第 ${job.history.length + 1} 步 · ${target?.name || '全局模式'}`}
                     </span>
                   </div>
                   <strong>{describe(job.steps[0])}</strong>

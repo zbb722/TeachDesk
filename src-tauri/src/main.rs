@@ -132,12 +132,14 @@ fn set_key(window: WebviewWindow, state: State<Store>, value: String) -> Res<boo
         }
     }
     *state.key.lock().unwrap() = value.to_owned();
+    planner::reset();
     Ok(!value.is_empty())
 }
 #[tauri::command]
 fn cancel(state: State<Store>) {
     state.stop.fetch_add(1, Ordering::SeqCst);
     desktop::stop_recording();
+    planner::reset();
     if let Ok(mut s) = state.connection.try_lock() {
         s.take();
     }
@@ -246,8 +248,13 @@ fn main() {
             planner::reveal_helper,
             planner::plan
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("TeachDesk failed to start")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                planner::reset();
+            }
+        });
 }
 #[cfg(test)]
 mod tests {

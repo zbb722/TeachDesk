@@ -172,7 +172,10 @@ impl Session {
     agentPreset: ptc
     blockSystemInput: true
     connectTimeoutMs: 20000
-    screenshotTarget: {{longEdge: 1440, maxBytes: 2097152}}
+    screenshotTarget: {{longEdge: 1024, maxBytes: 600000}}
+    inputGap:
+      activate: {{quietForMs: 150, maxWaitMs: 600, events: keyboard}}
+      show: {{quietForMs: 150, maxWaitMs: 600, events: keyboard}}
 ",
             platform::PROVIDER
         );
@@ -569,7 +572,7 @@ impl Session {
             const overlaps = (a, b) => a && b && a.x < b.x + b.width + 40 && a.x + a.width + 40 > b.x && a.y < b.y + b.height + 40 && a.y + a.height + 40 > b.y;
             const popups = wins.filter(w => w.windowId !== surface.windowId && w.bounds && w.bounds.width >= 40 && w.bounds.height >= 24 && overlaps(w.bounds, mb) && (!w.title || w.bounds.width * w.bounds.height < mb.width * mb.height * 0.5));
             activeSurface = popups.length ? await targetApp.getWindow(popups[0].windowId) : surface;"#;
-        if !self.screen {
+        let obs = if !self.screen {
             let code = format!(
                 r#"{{ {pick_surface}
                 const w = wins.find(x => x.windowId === activeSurface.windowId) || mainWin;
@@ -577,13 +580,29 @@ impl Session {
                 inspect(JSON.stringify({{mimeType:"text/plain",
                   data:"Window bounds: "+JSON.stringify(w.bounds)+"\n"+tree.slice(0,18000)}}));}}"#
             );
-            return self.call(&code, false, state, epoch);
+            self.call(&code, false, state, epoch)
+        } else {
+            let code = format!(
+                r#"{{ {pick_surface}
+                inspect(await activeSurface.getScreenshot()); }}"#
+            );
+            self.call(&code, false, state, epoch)
+        };
+        match obs {
+            Ok(v) => Ok(v),
+            Err(e) if is_global && e.contains("WINDOW_CHANGED") => {
+                self.current_target = None;
+                let list: Vec<String> = visible()?
+                    .into_iter()
+                    .map(|w| format!("- {} ({}, {}x{})", w.name, w.bundle, w.width, w.height))
+                    .collect();
+                Ok(json!({
+                    "mimeType": "text/plain",
+                    "data": format!("Previous window closed or changed. Call switch to pick another window.\nOpen windows:\n{}", list.join("\n"))
+                }))
+            }
+            Err(e) => Err(e),
         }
-        let code = format!(
-            r#"{{ {pick_surface}
-            inspect(await activeSurface.getScreenshot()); }}"#
-        );
-        self.call(&code, false, state, epoch)
     }
 }
 

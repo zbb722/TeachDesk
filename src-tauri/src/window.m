@@ -39,8 +39,10 @@ static char *encoded(id data) {
 static NSString *appIcon(NSRunningApplication *app, NSMutableDictionary *cache) {
     NSString *bid = app.bundleIdentifier;
     if (!bid.length) return @"";
-    NSString *cached = cache[bid];
-    if (cached) return cached;
+    @synchronized(cache) {
+        NSString *cached = cache[bid];
+        if (cached) return cached;
+    }
     NSImage *img = app.icon;
     if (!img) return @"";
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
@@ -58,14 +60,18 @@ static NSString *appIcon(NSRunningApplication *app, NSMutableDictionary *cache) 
     [NSGraphicsContext restoreGraphicsState];
     NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     NSString *url = png.length ? [@"data:image/png;base64," stringByAppendingString:[png base64EncodedStringWithOptions:0]] : @"";
-    cache[bid] = url;
+    @synchronized(cache) {
+        cache[bid] = url;
+    }
     return url;
 }
 
 char *td_windows(void) {
     @autoreleasepool {
+        static NSMutableDictionary *icons = nil;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{ icons = [NSMutableDictionary new]; });
         NSMutableArray *rows=[NSMutableArray new];
-        NSMutableDictionary *icons=[NSMutableDictionary new];
         for(NSDictionary *w in windows()){
             CGRect frame;
             if (!bounds(w,&frame)) continue;
