@@ -118,6 +118,19 @@ fn set_key(window: WebviewWindow, state: State<Store>, value: String) -> Res<boo
     {
         return Err("请检查 API Key 格式".into());
     }
+    {
+        let db = state.db.lock().unwrap();
+        if value.is_empty() {
+            db.execute("DELETE FROM settings WHERE k='api_key'", [])
+                .map_err(|e| e.to_string())?;
+        } else {
+            db.execute(
+                "INSERT INTO settings(k,v) VALUES('api_key',?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                [value],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     *state.key.lock().unwrap() = value.to_owned();
     Ok(!value.is_empty())
 }
@@ -169,15 +182,26 @@ fn main() {
             let db = Connection::open(dir.join("teachdesk.sqlite"))?;
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
-                 INSERT OR IGNORE INTO workspace VALUES(2,'');",
+                 INSERT OR IGNORE INTO workspace VALUES(2,'');
+                 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
             )?;
+            let saved_key = std::env::var("DEEPSEEK_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    db.query_row("SELECT v FROM settings WHERE k='api_key'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok()
+                })
+                .unwrap_or_default();
             let shortcuts = app.global_shortcut().register(stop).is_ok()
                 && app.global_shortcut().register(quick).is_ok();
             app.manage(Store {
                 db: Mutex::new(db),
                 stop: AtomicU64::new(0),
                 shortcuts,
-                key: Mutex::new(std::env::var("DEEPSEEK_API_KEY").unwrap_or_default()),
+                key: Mutex::new(saved_key),
                 connection: Mutex::new(None),
             });
             let quick_win =

@@ -36,18 +36,49 @@ static char *encoded(id data) {
     return str ? strdup(str.UTF8String) : NULL;
 }
 
+static NSString *appIcon(NSRunningApplication *app, NSMutableDictionary *cache) {
+    NSString *bid = app.bundleIdentifier;
+    if (!bid.length) return @"";
+    NSString *cached = cache[bid];
+    if (cached) return cached;
+    NSImage *img = app.icon;
+    if (!img) return @"";
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL pixelsWide:36 pixelsHigh:36 bitsPerSample:8
+        samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+        bytesPerRow:0 bitsPerPixel:0];
+    if (!rep) return @"";
+    rep.size = NSMakeSize(36, 36);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    ctx.imageInterpolation = NSImageInterpolationHigh;
+    [NSGraphicsContext setCurrentContext:ctx];
+    [img drawInRect:NSMakeRect(0, 0, 36, 36) fromRect:NSZeroRect
+          operation:NSCompositingOperationSourceOver fraction:1.0];
+    [NSGraphicsContext restoreGraphicsState];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    NSString *url = png.length ? [@"data:image/png;base64," stringByAppendingString:[png base64EncodedStringWithOptions:0]] : @"";
+    cache[bid] = url;
+    return url;
+}
+
 char *td_windows(void) {
     @autoreleasepool {
         NSMutableArray *rows=[NSMutableArray new];
+        NSMutableDictionary *icons=[NSMutableDictionary new];
         for(NSDictionary *w in windows()){
             CGRect frame;
             if (!bounds(w,&frame)) continue;
             pid_t pid=[w[(id)kCGWindowOwnerPID] intValue];
             NSRunningApplication *app=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
             if (!eligible(app)) continue;
-            [rows addObject:@{@"pid":@(pid),@"id":w[(id)kCGWindowNumber],
+            NSString *icon = appIcon(app, icons);
+            NSMutableDictionary *item = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"pid":@(pid),@"id":w[(id)kCGWindowNumber],
                 @"bundle":app.bundleIdentifier, @"name":app.localizedName?:app.bundleIdentifier,
                 @"width":@((long)frame.size.width),@"height":@((long)frame.size.height)}];
+            if (icon.length) item[@"icon"] = icon;
+            [rows addObject:item];
         }
         return encoded(rows);
     }

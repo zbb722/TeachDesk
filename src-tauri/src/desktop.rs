@@ -16,7 +16,7 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 use platform::{visible, KEYBOARD};
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pid: i32,
@@ -25,6 +25,18 @@ pub struct Target {
     name: String,
     width: u32,
     height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+}
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.id == other.id
+            && self.bundle == other.bundle
+            && self.name == other.name
+            && self.width == other.width
+            && self.height == other.height
+    }
 }
 fn verify(t: &Target, project: &str, state: &Store) -> Res<()> {
     let data: Value =
@@ -85,6 +97,7 @@ pub fn record(
 pub enum Action {
     Click { x: u16, y: u16 },
     Button { name: String },
+    Switch { app: String },
     Scroll { x: u16, y: u16, delta: i8 },
     Type { text: String },
     Key { key: String },
@@ -96,12 +109,16 @@ impl Action {
             Action::Button { name } if buttons::valid_name(name) => Ok((
                 String::new(), format!("按名称点击按钮「{name}」\n找不到唯一匹配项时停止。")
             )),
+            Action::Switch { app } if !app.trim().is_empty() && app.chars().count()<=100 &&
+                !app.chars().any(|c|c.is_control()||matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')) => Ok((
+                String::new(), format!("切换到应用「{}」", app.trim()),
+            )),
             Action::Click {x,y} if *x<=999 && *y<=999 => Ok((
-                format!("surface.click([{x},{y}],{{relative:true}})"),
+                format!("activeSurface.click([{x},{y}],{{relative:true}})"),
                 format!("点击窗口位置 ({x}, {y}) / 1000"),
             )),
             Action::Scroll {x,y,delta} if *x<=999 && *y<=999 && (-10..=10).contains(delta) && *delta!=0 => Ok((
-                format!("surface.scroll({{x:{x},y:{y},deltaLinesX:0,deltaLinesY:{delta},relative:true}})"),
+                format!("activeSurface.scroll({{x:{x},y:{y},deltaLinesX:0,deltaLinesY:{delta},relative:true}})"),
                 format!("在 ({x}, {y}) / 1000 向{}滚动 {} 行",if *delta>0{"上"}else{"下"},delta.abs()),
             )),
             Action::Type {text} if !text.trim().is_empty() && text.chars().count()<=300 &&
@@ -124,6 +141,8 @@ pub struct Session {
     _dir: tempfile::TempDir,
     screen: bool,
     bound: Option<(String, Target)>,
+    global: Option<String>,
+    current_target: Option<Target>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -185,6 +204,8 @@ impl Session {
             _dir: dir,
             screen: false,
             bound: None,
+            global: None,
+            current_target: None,
         };
         let hello=s.request("initialize",json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"TeachDesk","version":env!("CARGO_PKG_VERSION")},"capabilities":{"elicitation":{"form":{}}}}),false,state,epoch)?;
         if hello["serverInfo"]["name"] != "dsh_cua"
@@ -316,6 +337,7 @@ impl Session {
                const candidates = (await targetApp.getWindows()).filter(w => w.isOnScreen && w.windowId === '{}');
                if (candidates.length !== 1) throw Error("WINDOW_CHANGED");
                const surface = await targetApp.getWindow(candidates[0].windowId);
+               let activeSurface = surface;
                inspect(JSON.stringify(surface.windowId === candidates[0].windowId))"#,
             json!(platform::selector(t)?),
             t.id
@@ -325,59 +347,203 @@ impl Session {
         }
         verify(t, project, state)?;
         self.bound = Some((project.to_owned(), t.clone()));
+        self.global = None;
+        self.current_target = Some(t.clone());
         Ok(())
+    }
+    fn bind_global(&mut self, project: &str, state: &Store, epoch: u64) -> Res<()> {
+        let perms = self.check(state, epoch)?;
+        self.screen = perms["screenRecording"] == true;
+        if perms["accessibility"] != true {
+            return Err(if cfg!(windows) {
+                "DSH 无法访问桌面，请检查 Windows 会话"
+            } else {
+                "请先为 DSH Computer Use 授予辅助功能权限"
+            }
+            .into());
+        }
+        self.call(
+            "const apps = new Map(); let targetApp = null; let surface = null; let activeSurface = null; inspect(JSON.stringify(true));",
+            false,
+            state,
+            epoch,
+        )?;
+        self.bound = None;
+        self.global = Some(project.to_owned());
+        self.current_target = None;
+        Ok(())
+    }
+    fn switch_app(
+        &mut self,
+        project: &str,
+        query: &str,
+        state: &Store,
+        epoch: u64,
+    ) -> Res<Value> {
+        if self.global.as_deref() != Some(project) {
+            return Err("当前未处于全局自动模式".into());
+        }
+        let q = query.trim();
+        let ql = q.to_lowercase();
+        if ["terminal", "iterm", "ghostty", "warp", "keychain", "password", "systempreferences", "system settings", "系统设置", "钥匙串", "密码", "终端", "teachdesk", "cmd", "powershell", "regedit", "taskmgr"]
+            .iter()
+            .any(|bad| ql.contains(bad))
+        {
+            return Err("安全限制：全局模式禁止操作终端、密码或系统设置类应用".into());
+        }
+        let wins = visible()?;
+        let matched = wins
+            .iter()
+            .find(|w| w.name.eq_ignore_ascii_case(q) || w.bundle.eq_ignore_ascii_case(q))
+            .or_else(|| {
+                wins.iter().find(|w| {
+                    w.name.to_lowercase().contains(&ql) || w.bundle.to_lowercase().contains(&ql)
+                })
+            })
+            .cloned();
+        if let Some(t) = matched {
+            let sel = platform::selector(&t)?;
+            let activate_js = if cfg!(target_os = "macos") {
+                "try { await targetApp.activate(); } catch {}"
+            } else {
+                ""
+            };
+            let code = format!(
+                r#"{{ const sel = {};
+                let appObj = apps.get(sel);
+                if (!appObj) {{ appObj = await cua.getApp(sel); apps.set(sel, appObj); }}
+                const ws = (await appObj.getWindows()).filter(w => w.isOnScreen);
+                const chosen = ws.find(w => w.windowId === '{}') || ws[0];
+                if (!chosen) throw Error("WINDOW_CHANGED");
+                targetApp = appObj;
+                surface = await targetApp.getWindow(chosen.windowId);
+                activeSurface = surface;
+                {}
+                inspect(JSON.stringify(true)); }}"#,
+                json!(sel),
+                t.id,
+                activate_js
+            );
+            self.call(&code, true, state, epoch)?;
+            self.current_target = Some(t.clone());
+            return Ok(json!({ "dispatched": true, "target": t }));
+        }
+        if cfg!(windows) {
+            return Err(format!("未找到正在运行的「{q}」窗口，请先打开该应用"));
+        }
+        let launch_code = format!(
+            r#"{{ const found = (await cua.findApps({})).filter(a => {{
+              const id = (a.id || '').toLowerCase();
+              return !['app.teachdesk.desktop','com.apple.systempreferences','com.apple.terminal','com.googlecode.iterm2','com.apple.scripteditor2','com.apple.keychainaccess','com.apple.finder','com.apple.securityagent','com.apple.passwords','com.mitchellh.ghostty','dev.warp.warp-stable'].includes(id);
+            }});
+            if (!found.length) throw Error("APP_NOT_FOUND");
+            const pick = found.find(a => (a.displayName || '').toLowerCase() === {} || (a.id || '').toLowerCase() === {}) || found[0];
+            const key = pick.identity || pick.id;
+            let appObj = apps.get(key);
+            if (!appObj) {{ appObj = await cua.getApp(key); apps.set(key, appObj); }}
+            try {{ await appObj.show(); }} catch {{}}
+            try {{ await appObj.activate(); }} catch {{}}
+            let ws = [];
+            for (let i = 0; i < 12; i++) {{
+              ws = (await appObj.getWindows()).filter(w => w.isOnScreen);
+              if (ws.length) break;
+              await new Promise(r => setTimeout(r, 200));
+            }}
+            if (!ws.length) throw Error("WINDOW_CHANGED");
+            targetApp = appObj;
+            surface = await targetApp.getWindow(ws[0].windowId);
+            activeSurface = surface;
+            inspect(JSON.stringify({{ id: pick.id || '', name: pick.displayName || {} }})); }}"#,
+            json!(q),
+            json!(ql),
+            json!(ql),
+            json!(q)
+        );
+        let launched = self.call(&launch_code, true, state, epoch)?;
+        let after = visible()?;
+        let lid = launched["id"].as_str().unwrap_or("").to_lowercase();
+        let lname = launched["name"].as_str().unwrap_or(q).to_lowercase();
+        let next_target = after
+            .into_iter()
+            .find(|w| {
+                (!lid.is_empty() && w.bundle.to_lowercase() == lid)
+                    || w.name.to_lowercase().contains(&lname)
+                    || w.name.to_lowercase().contains(&ql)
+            });
+        self.current_target = next_target.clone();
+        Ok(json!({ "dispatched": true, "target": next_target }))
     }
     fn buttons(
         &mut self,
-        t: &Target,
+        t: Option<&Target>,
         project: &str,
         state: &Store,
         epoch: u64,
     ) -> Res<Vec<buttons::Button>> {
-        if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
-            return Err("请重新连接所选窗口".into());
+        if self.global.as_deref() != Some(project) {
+            let t = t.ok_or("请重新连接所选窗口")?;
+            if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
+                return Err("请重新连接所选窗口".into());
+            }
+            verify(t, project, state)?;
         }
-        verify(t, project, state)?;
         if cfg!(windows) {
             return Ok(vec![]);
         }
         let view=self.call(
             r#"{const w=(await targetApp.getWindows()).find(w => w.windowId === surface.windowId && w.isOnScreen);
                 if (!w) throw Error("WINDOW_CHANGED");
-                inspect(JSON.stringify({tree:await surface.getAccessibilityTree({details:true,maxElements:500}),frame:w.bounds}));}"#,
+                inspect(JSON.stringify({tree:await surface.getAccessibilityTree({details:true,maxElements:800}),frame:w.bounds}));}"#,
             false,state,epoch)?;
         Ok(buttons::parse(&view))
     }
     fn apply(
         &mut self,
-        t: &Target,
+        t: Option<&Target>,
         project: &str,
         op: Option<Action>,
         state: &Store,
         epoch: u64,
     ) -> Res<Value> {
-        if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
-            return Err("请重新连接所选窗口".into());
+        let is_global = self.global.as_deref() == Some(project);
+        if !is_global {
+            let t = t.ok_or("请重新连接所选窗口")?;
+            if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
+                return Err("请重新连接所选窗口".into());
+            }
+            verify(t, project, state)?;
         }
-        verify(t, project, state)?;
         if let Some(action) = op {
+            if let Action::Switch { app } = &action {
+                return self.switch_app(project, app, state, epoch);
+            }
+            if is_global && self.current_target.is_none() {
+                return Err("请先切换到目标应用窗口".into());
+            }
             let (mut expression, _) = action.encode()?;
             if let Action::Button { name } = &action {
-                // Resolve again AFTER the native confirmation. No coordinate fallback.
                 let found = self
                     .buttons(t, project, state, epoch)?
                     .into_iter()
                     .find(|b| b.name == *name)
-                    .ok_or("没有找到唯一、可用的同名按钮，已停止并保留原界面")?;
-                expression = format!("surface.invoke('{}')", found.id);
-                verify(t, project, state)?;
+                    .ok_or("没有找到唯一、可用的同名按钮，请改用坐标点击或重试")?;
+                expression = format!("activeSurface.invoke('{}')", found.id);
+                if !is_global {
+                    verify(t.unwrap(), project, state)?;
+                }
             }
-            let keyboard = matches!(action, Action::Key { .. } | Action::Type { .. });
+            let activate_js = if cfg!(target_os = "macos") {
+                "try { await targetApp.activate(); } catch {}"
+            } else {
+                ""
+            };
             let code = format!(
                 r#"{{const visible = (await targetApp.getWindows()).filter(w=>w.isOnScreen);
-       if (!visible.some(w=>w.windowId===surface.windowId) || ({} && visible.length!==1)) throw Error("AMBIGUOUS_WINDOW");
+       if (!visible.some(w=>w.windowId===surface.windowId)) throw Error("WINDOW_CHANGED");
+       if (!visible.some(w=>w.windowId===activeSurface.windowId)) activeSurface = surface;
+       {}
        inspect(JSON.stringify(await {}));}}"#,
-                keyboard && !cfg!(windows),
+                activate_js,
                 expression
             );
             let report = self.call(&code, false, state, epoch)?;
@@ -386,21 +552,38 @@ impl Session {
             }
             return Ok(report);
         }
-        if !self.screen {
-            return self.call(
-                r#"{const w = (await targetApp.getWindows()).find(w => w.windowId === surface.windowId);
-                const tree = await surface.getAccessibilityTree({details:true, maxElements:160});
-                inspect(JSON.stringify({mimeType:"text/plain",
-                  data:"Window bounds: "+JSON.stringify(w.bounds)+"\n"+tree.slice(0,16000)}));}"#,
-                false, state, epoch,
-            );
+        if is_global && self.current_target.is_none() {
+            let list: Vec<String> = visible()?
+                .into_iter()
+                .map(|w| format!("- {} ({}, {}x{})", w.name, w.bundle, w.width, w.height))
+                .collect();
+            return Ok(json!({
+                "mimeType": "text/plain",
+                "data": format!("Global auto mode active. No window focused yet. Call switch first.\nOpen windows:\n{}", list.join("\n"))
+            }));
         }
-        self.call(
-            "inspect(await surface.getScreenshot())",
-            false,
-            state,
-            epoch,
-        )
+        let pick_surface = r#"const wins = (await targetApp.getWindows()).filter(w => w.isOnScreen);
+            const mainWin = wins.find(w => w.windowId === surface.windowId);
+            if (!mainWin) throw Error("WINDOW_CHANGED");
+            const mb = mainWin.bounds;
+            const overlaps = (a, b) => a && b && a.x < b.x + b.width + 40 && a.x + a.width + 40 > b.x && a.y < b.y + b.height + 40 && a.y + a.height + 40 > b.y;
+            const popups = wins.filter(w => w.windowId !== surface.windowId && w.bounds && w.bounds.width >= 40 && w.bounds.height >= 24 && overlaps(w.bounds, mb) && (!w.title || w.bounds.width * w.bounds.height < mb.width * mb.height * 0.5));
+            activeSurface = popups.length ? await targetApp.getWindow(popups[0].windowId) : surface;"#;
+        if !self.screen {
+            let code = format!(
+                r#"{{ {pick_surface}
+                const w = wins.find(x => x.windowId === activeSurface.windowId) || mainWin;
+                const tree = await activeSurface.getAccessibilityTree({{details:true, maxElements:240}});
+                inspect(JSON.stringify({{mimeType:"text/plain",
+                  data:"Window bounds: "+JSON.stringify(w.bounds)+"\n"+tree.slice(0,18000)}}));}}"#
+            );
+            return self.call(&code, false, state, epoch);
+        }
+        let code = format!(
+            r#"{{ {pick_surface}
+            inspect(await activeSurface.getScreenshot()); }}"#
+        );
+        self.call(&code, false, state, epoch)
     }
 }
 
@@ -416,18 +599,37 @@ pub async fn desktop(
     let app = window.app_handle().clone();
     let state = app.state::<Store>();
     let epoch = state.stop.load(Ordering::SeqCst);
-    if op != "check" && op != "disconnect" {
-        let t = target.as_ref().ok_or("请先选择目标窗口")?;
-        verify(t, &project, &state)?;
+    if op == "connect_global" {
+        let ok = rfd::AsyncMessageDialog::new()
+            .set_title("TeachDesk · 全局自动模式授权")
+            .set_description(
+                "允许 DSH 在全局自动模式下按需访问并切换常规桌面应用？\n\n已自动排除终端、系统设置、钥匙串、密码等敏感应用，随时可按全局快捷键停止。",
+            )
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show()
+            .await;
+        if ok != rfd::MessageDialogResult::Ok {
+            return Err("已拒绝，未开启全局模式".into());
+        }
+    } else if op != "check" && op != "disconnect" {
+        if let Some(t) = target.as_ref() {
+            verify(t, &project, &state)?;
+        } else if op == "connect" || op == "buttons" {
+            return Err("请先选择目标窗口".into());
+        }
         let text = match op.as_str() {
-            "connect" => {
-                Some("允许 DSH 访问此应用，并读取选中的窗口？每个动作仍会单独确认。".into())
+            "connect" => Some(
+                "允许 DSH 访问此应用，并读取选中的窗口？可在应用内确认操作或随时按全局快捷键停止。",
+            ),
+            "execute" => {
+                action.as_ref().ok_or("缺少动作")?.encode()?;
+                None
             }
-            "execute" => Some(action.as_ref().ok_or("缺少动作")?.encode()?.1),
             "observe" | "buttons" => None,
             _ => return Err("未知请求".into()),
         };
         if let Some(summary) = text {
+            let t = target.as_ref().unwrap();
             let ok = rfd::AsyncMessageDialog::new()
                 .set_title("TeachDesk · 单次授权")
                 .set_description(format!(
@@ -454,30 +656,36 @@ pub async fn desktop(
             connection.take();
             return Ok(Value::Null);
         }
-        if op == "connect" || op == "check" {
+        if op == "connect" || op == "connect_global" || op == "check" {
             connection.take();
             let mut session = Session::open(&state, epoch)?;
             if op == "check" {
                 return session.check(&state, epoch);
             }
-            session.bind(&project, target.as_ref().unwrap(), &state, epoch)?;
+            if op == "connect_global" {
+                session.bind_global(&project, &state, epoch)?;
+            } else {
+                session.bind(&project, target.as_ref().unwrap(), &state, epoch)?;
+            }
             *connection = Some(session);
             return Ok(json!(true));
         }
         let session = connection.as_mut().ok_or("请先连接目标窗口")?;
         if op == "buttons" {
-            let rows = session.buttons(target.as_ref().unwrap(), &project, &state, epoch)?;
+            let rows = session.buttons(target.as_ref(), &project, &state, epoch)?;
             return Ok(json!(rows));
         }
         let result = session.apply(
-            target.as_ref().unwrap(),
+            target.as_ref(),
             &project,
             if op == "execute" { action } else { None },
             &state,
             epoch,
         );
-        if result.is_err() {
-            connection.take();
+        if let Err(ref msg) = result {
+            if msg.contains("超时") || msg.contains("连接中断") || msg.contains("MCP 请求失败") {
+                connection.take();
+            }
         }
         result
     })
@@ -515,7 +723,7 @@ mod tests {
         let input = "\"); unexpected(); //";
         let code = Action::Type { text: input.into() }.encode().unwrap().0;
         let scope = if cfg!(windows) {
-            "surface"
+            "activeSurface"
         } else {
             "targetApp"
         };
@@ -636,13 +844,13 @@ fn disposable_window() {
     assert!(verify(target, "different", &state).is_err());
     let mut session = Session::open(&state, 0).unwrap();
     session.bind("test", target, &state, 0).unwrap();
-    let observe = |s: &mut Session| s.apply(target, "test", None, &state, 0).unwrap();
+    let observe = |s: &mut Session| s.apply(Some(target), "test", None, &state, 0).unwrap();
     let initial = observe(&mut session);
     assert!(!initial["data"].as_str().unwrap().is_empty());
     println!("Read window via {}", initial["mimeType"]);
     #[cfg(target_os = "macos")]
     let locate = |s: &mut Session| {
-        let buttons = s.buttons(target, "test", &state, 0).unwrap();
+        let buttons = s.buttons(Some(target), "test", &state, 0).unwrap();
         let button = buttons
             .iter()
             .find(|b| b.name == "TeachDesk Confirm")
@@ -667,7 +875,7 @@ fn disposable_window() {
     ];
     for step in steps {
         let result = session
-            .apply(target, "test", Some(step), &state, 0)
+            .apply(Some(target), "test", Some(step), &state, 0)
             .unwrap();
         assert_eq!(result["dispatched"], true);
         thread::sleep(Duration::from_millis(400));
@@ -678,7 +886,7 @@ fn disposable_window() {
         assert!((moved - before).abs() > 200.);
         let press = |s: &mut Session| {
             s.apply(
-                target,
+                Some(target),
                 "test",
                 Some(Action::Button {
                     name: "TeachDesk Confirm".into(),
@@ -697,7 +905,7 @@ fn disposable_window() {
     state.stop.fetch_add(1, Ordering::SeqCst);
     assert!(session
         .apply(
-            target,
+            Some(target),
             "test",
             Some(Action::Key {
                 key: "tab".to_string()

@@ -3,9 +3,7 @@ import { createRoot } from 'react-dom/client'
 import {
   ArrowUp,
   ChevronDown,
-  ChevronsUpDown,
   Check,
-  Monitor,
   RefreshCw,
   CircleDot,
   CheckCircle2,
@@ -19,13 +17,20 @@ import {
   Folder,
   Plus,
   Settings,
-  SquarePen,
   X,
   ShieldCheck,
   Play,
   Pause,
   ArrowUpRight,
-  KeyRound,
+  PanelLeft,
+  Trash2,
+  Zap,
+  Eye,
+  FileText,
+  Sun,
+  Moon,
+  Monitor,
+  Globe,
 } from 'lucide-react'
 import {
   project,
@@ -49,14 +54,8 @@ import { Studio, StepFields, newSkill } from './Studio'
 import * as api from './bridge'
 import './style.css'
 
-const pages = [
-  { label: '运行任务', icon: SquarePen },
-  { label: '示范教学', icon: MousePointer2 },
-  { label: '技能库', icon: Layers },
-  { label: '项目设置', icon: Settings },
-  { label: '执行记录', icon: History },
-]
 type Permissions = { accessibility: boolean; screenRecording: boolean }
+type ThemeMode = 'system' | 'light' | 'dark'
 type Job = {
   title: string
   steps: Step[]
@@ -66,7 +65,21 @@ type Job = {
   paused: boolean
 }
 type Status = Awaited<ReturnType<typeof api.load>>
+const isMacNative = api.native && !api.windowsHost
+
+function readTheme(): ThemeMode {
+  const saved = localStorage.getItem('teachdesk.theme')
+  return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
+}
+
+function applyTheme(mode: ThemeMode) {
+  const dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+}
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const fatalSessionError = (text: string) =>
+  /超时|连接中断|MCP 请求失败|重新连接|目标窗口已关闭/.test(text)
+
 function Quick() {
   const [text, set] = useState('')
   const el = useRef<HTMLInputElement>(null)
@@ -83,16 +96,17 @@ function Quick() {
         autoFocus
         ref={el}
         maxLength={1500}
-        placeholder="输入任务…"
+        placeholder="描述操作…"
         value={text}
         onChange={(e) => set(e.target.value)}
       />
-      <button className="primary" aria-label="发送任务">
+      <button className="primary send" aria-label="发送任务">
         <ArrowUp />
       </button>
     </form>
   )
 }
+
 function ModelSettings({
   ready,
   update,
@@ -108,7 +122,7 @@ function ModelSettings({
       const enabled = await api.setKey(input)
       update(enabled)
       set('')
-      notify(enabled ? '密钥已填入，仅本次有效' : '已清除密钥')
+      notify(enabled ? '密钥已保存到本地' : '已清除密钥')
     } catch (e) {
       notify(msg(e))
     }
@@ -117,9 +131,9 @@ function ModelSettings({
     <section className="box stack">
       <div className="row">
         <h3>DeepSeek Flash</h3>
-        {ready && <span className="state">已填写</span>}
+        {ready && <span className="state">已保存</span>}
       </div>
-      <div className="row apiKey">
+      <div className="row">
         <input
           aria-label="API Key"
           type="password"
@@ -127,72 +141,52 @@ function ModelSettings({
           autoComplete="off"
           spellCheck={false}
           value={value}
-          placeholder={api.native ? 'DeepSeek API Key' : '仅限桌面端'}
+          placeholder={api.native ? 'DeepSeek API Key（本地保存，重启无需重填）' : '仅限桌面端'}
           onChange={(e) => set(e.target.value)}
         />
-        {ready && <button onClick={() => apply('')}>清除密钥</button>}
+        {ready && <button onClick={() => apply('')}>清除</button>}
         <button className="primary" disabled={!api.native || !value.trim()} onClick={() => apply(value)}>
-          本次使用
+          保存
         </button>
       </div>
     </section>
-  )
-}
-function ContextPreview({
-  p,
-  task,
-  target,
-  skill,
-}: {
-  p: Project
-  task: string
-  target: Target
-  skill?: Skill
-}) {
-  const [open, setOpen] = useState(false)
-  const preview = open ? context(p, task, target, [], skill) : undefined
-  return (
-    <details className="contextPreview" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>参考内容</summary>
-      {preview && (
-        <div className="stack">
-          <strong>系统提示词</strong>
-          <p>{preview.prompt || '未设置'}</p>
-          <strong>匹配知识 · {preview.knowledge.length} 条</strong>
-          <p>{preview.knowledge.join('\n') || '暂无匹配'}</p>
-          <strong>示范 · {preview.demonstration?.name || '未附加'}</strong>
-          {preview.demonstration && (
-            <>
-              {preview.demonstration.note && <p>{preview.demonstration.note}</p>}
-              {preview.demonstration.steps?.map((step, i) => (
-                <div key={i} className="line">
-                  <b>{i + 1}</b>
-                  {describe(step)}
-                </div>
-              ))}
-            </>
-          )}
-        </div>
-      )}
-    </details>
   )
 }
 
 function App({ status }: { status: Status }) {
   const [ws, setWs] = useState<Workspace>(status.data)
   const [saved, setSaved] = useState('本地已保存')
-  const [page, setPage] = useState(0),
-    [menu, setMenu] = useState(false)
-  const [name, setName] = useState(''),
-    [task, setTask] = useState(''),
-    [cloud, setCloud] = useState(true)
-  const [job, setJob] = useState<Job>(),
-    [busy, setBusy] = useState(false)
-  const [draft, setDraft] = useState<Skill>(),
-    [demo, setDemo] = useState<Step[]>([])
+  const [page, setPage] = useState(0)
+  const [drawer, setDrawer] = useState(false)
+  const [winPop, setWinPop] = useState(false)
+  const [plusPop, setPlusPop] = useState(false)
+  const [menu, setMenu] = useState(false)
+  const [showPreview, setShowPreview] = useState(false)
+  const [showContext, setShowContext] = useState(false)
+  const [name, setName] = useState('')
+  const [task, setTask] = useState('')
+  const [cloud, setCloud] = useState(true)
+  const [autoRun, setAutoRunState] = useState(() => localStorage.getItem('teachdesk.autorun') === '1')
+  const setAutoRun = (next: boolean | ((v: boolean) => boolean)) => {
+    setAutoRunState((prev) => {
+      const val = typeof next === 'function' ? next(prev) : next
+      localStorage.setItem('teachdesk.autorun', val ? '1' : '0')
+      return val
+    })
+  }
+  const [globalMode, setGlobalMode] = useState(true)
+  const [job, setJob] = useState<Job>()
+  const [busy, setBusy] = useState(false)
+  const [draft, setDraft] = useState<Skill>()
+  const [demo, setDemo] = useState<Step[]>([])
   const [hints, setHints] = useState<Record<number, { name: string; use: boolean }>>({})
   const snapshot = useRef<{ after: number; buttons: ButtonHint[] }>({ after: 0, buttons: [] })
-  const [target, setTarget] = useState<Target>()
+  const [target, setTargetState] = useState<Target>()
+  const targetRef = useRef<Target | undefined>(undefined)
+  const setTarget = (next?: Target) => {
+    targetRef.current = next
+    setTargetState(next)
+  }
   const [choices, setChoices] = useState<Target[]>([])
   const [connected, setConnected] = useState(false)
   const [frame, setFrame] = useState<Frame>()
@@ -202,34 +196,71 @@ function App({ status }: { status: Status }) {
   const [stroke, setStroke] = useState<Step>({ kind: 'click', x: 500, y: 500 })
   const [note, annotate] = useState('')
   const [skillRef, chooseSkill] = useState('')
-  const [consent, setConsent] = useState(false)
+  const [consent, setConsentState] = useState(() => localStorage.getItem('teachdesk.consent') !== '0')
+  const setConsent = (v: boolean) => {
+    setConsentState(v)
+    localStorage.setItem('teachdesk.consent', v ? '1' : '0')
+  }
+  const [theme, setThemeState] = useState<ThemeMode>(readTheme)
+  const setTheme = (next: ThemeMode) => {
+    setThemeState(next)
+    localStorage.setItem('teachdesk.theme', next)
+  }
+  useEffect(() => {
+    applyTheme(theme)
+    if (theme !== 'system') return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = () => applyTheme('system')
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [theme])
   const [keyReady, setKeyReady] = useState(status.key)
-  const [perms, setPerms] = useState<{ accessibility: boolean; screenRecording: boolean }>()
-  const [message, setMessage] = useState(''),
-    [withContext, include] = useState(false),
-    [done, setDone] = useState('')
-  const seq = useRef(0),
-    timeout = useRef<number>(0)
+  const [perms, setPerms] = useState<Permissions>()
+  const [message, setMessage] = useState('')
+  const [withContext, include] = useState(false)
+  const [done, setDone] = useState('')
+  const seq = useRef(0)
+  const timeout = useRef<number>(0)
+  const winWrap = useRef<HTMLDivElement>(null)
+  const plusWrap = useRef<HTMLDivElement>(null)
+  const projectInput = useRef<HTMLInputElement>(null)
+
   const p = ws.projects.find((s) => s.id === ws.current)!
+  const globalSpace = ws.projects.find((s) => s.standalone) || ws.projects[0]
+  const userProjects = ws.projects.filter((s) => !s.standalone)
+  const inProject = !p.standalone
   const allowed = !!target && p.allowed === target.bundle
   const availableSkills = p.skills.filter((s) => s.approved && s.bundle === target?.bundle)
   const selectedSkill = availableSkills.find((s) => s.id === skillRef)
   const locked = !!job || busy || recording
   const frozen = locked || !!draft || !!demo.length
-  const projectInput = useRef<HTMLInputElement>(null)
+
   const refresh = () =>
     api
       .windows()
       .then(setChoices)
       .catch((e) => notify(msg(e)))
+
   useEffect(() => {
     void refresh()
   }, [])
+
+  // Close popovers on outside click
+  useEffect(() => {
+    function onDocClick(e: MouseEvent) {
+      if (winPop && winWrap.current && !winWrap.current.contains(e.target as Node)) setWinPop(false)
+      if (plusPop && plusWrap.current && !plusWrap.current.contains(e.target as Node)) setPlusPop(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [winPop, plusPop])
+
   function notify(s: string) {
     setMessage(s)
     clearTimeout(timeout.current)
-    timeout.current = window.setTimeout(() => setMessage(''), 5000)
+    timeout.current = window.setTimeout(() => setMessage(''), 4500)
   }
+
   function patch(update: Partial<Project>, title?: string, detail = '') {
     setWs((w) => ({
       ...w,
@@ -246,6 +277,7 @@ function App({ status }: { status: Status }) {
       ),
     }))
   }
+
   useEffect(() => {
     let live = true
     setSaved('保存中…')
@@ -264,6 +296,7 @@ function App({ status }: { status: Status }) {
       live = false
     }
   }, [ws])
+
   const callbacks = useRef({ stop: () => {}, quick: (_s: string) => {} })
   callbacks.current = {
     stop: () => cancel(),
@@ -273,13 +306,14 @@ function App({ status }: { status: Status }) {
         return
       }
       setPage(0)
+      setDrawer(false)
       setTask(s)
       chooseSkill('')
-      setConsent(false)
       setDone('')
-      notify('任务已填入，请在主窗口确认发送')
+      notify('任务已填入')
     },
   }
+
   useEffect(() => {
     const a = api.on('stop', () => callbacks.current.stop()),
       b = api.on<string>('quick-task', (s) => callbacks.current.quick(s))
@@ -287,8 +321,12 @@ function App({ status }: { status: Status }) {
       if (
         e.key === 'Escape' ||
         ((api.windowsHost ? e.ctrlKey : e.metaKey) && e.shiftKey && e.code === 'KeyK')
-      )
+      ) {
+        setWinPop(false)
+        setPlusPop(false)
+        setDrawer(false)
         callbacks.current.stop()
+      }
       if (api.native && (api.windowsHost ? e.ctrlKey : e.metaKey) && e.shiftKey && e.code === 'KeyJ') {
         e.preventDefault()
         void api.showQuick()
@@ -301,14 +339,15 @@ function App({ status }: { status: Status }) {
       window.removeEventListener('keydown', escape)
     }
   }, [])
+
   function disconnect() {
     setConnected(false)
     setFrame(undefined)
-    setConsent(false)
     chooseSkill('')
     setJob(undefined)
     if (api.native) void api.desktop('disconnect', p.id).catch(() => {})
   }
+
   function cancel() {
     setMenu(false)
     seq.current++
@@ -325,6 +364,7 @@ function App({ status }: { status: Status }) {
       notify('已停止')
     }
   }
+
   function clearDemo() {
     setAdding(false)
     setDemo([])
@@ -333,17 +373,21 @@ function App({ status }: { status: Status }) {
     annotate('')
     setStroke({ kind: 'click', x: 500, y: 500 })
   }
+
   function changePage(next: number) {
     if (locked) return notify('请先停止或完成任务')
     if (demo.length && page !== next) return notify('请生成草稿或清空示范')
     if (draft && page !== next) return notify('请先保存或退出编辑')
     setPage(next)
+    setDrawer(false)
+    setPlusPop(false)
+    setWinPop(false)
     setAdding(false)
     chooseSkill('')
     setMenu(false)
     setDone('')
-    setConsent(false)
   }
+
   function switchProject(id: string, added?: Project) {
     seq.current++
     disconnect()
@@ -353,10 +397,25 @@ function App({ status }: { status: Status }) {
     setTask('')
     include(false)
     setMenu(false)
+    setDrawer(false)
     setDone('')
     setPage(added ? 3 : 0)
     setName('')
   }
+
+  function removeProject(id: string) {
+    const targetProj = ws.projects.find((q) => q.id === id)
+    if (!targetProj || targetProj.standalone) return
+    const nextCurrent = ws.current === id ? globalSpace.id : ws.current
+    if (ws.current === id) {
+      disconnect()
+      clearDemo()
+      setTarget(undefined)
+    }
+    setWs({ current: nextCurrent, projects: ws.projects.filter((q) => q.id !== id) })
+    notify('已删除项目')
+  }
+
   async function readFile(file?: File) {
     if (!file) return
     try {
@@ -368,6 +427,7 @@ function App({ status }: { status: Status }) {
       notify(msg(e))
     }
   }
+
   async function work(label: string, fn: (id: number) => Promise<void>) {
     if (busy) return
     const token = ++seq.current
@@ -378,12 +438,12 @@ function App({ status }: { status: Status }) {
       await fn(token)
     } catch (e) {
       if (token === seq.current) {
+        const text = msg(e)
         setRecording(false)
         setJob(undefined)
-        setConsent(false)
-        notify(msg(e))
-        patch({}, label, '未完成或用户拒绝')
-        if (label !== '请求切换应用') disconnect()
+        notify(text)
+        patch({}, label, text)
+        if (label === '连接 DSH' || fatalSessionError(text)) disconnect()
       }
     } finally {
       if (token === seq.current) {
@@ -392,69 +452,188 @@ function App({ status }: { status: Status }) {
       }
     }
   }
-  async function observe(id: number) {
-    const next = await api.desktop<Frame>('observe', p.id, target)
+
+  async function observe(id: number, t = targetRef.current, isGlobal = globalMode) {
+    const next = await api.desktop<Frame>('observe', p.id, isGlobal ? undefined : t)
     if (id !== seq.current) throw Error('已停止')
     setFrame(next)
     return next
   }
-  function connect() {
-    if (connected) {
+
+  function connectWindow(t = target) {
+    if (!t) return
+    if (connected && !globalMode && t.id === target?.id) {
       disconnect()
       return
     }
+    setWinPop(false)
     void work('连接 DSH', async (id) => {
-      await api.desktop('connect', p.id, target)
+      await api.desktop('connect', p.id, t)
       if (seq.current !== id) return
-      await observe(id)
+      await observe(id, t, false)
       setConnected(true)
-      patch({}, '已连接', target!.name + ' · 窗口 #' + target!.id)
+      patch({}, '已连接', t.name + ' · 窗口 #' + t.id)
     })
   }
-  function selectWindow(value: string) {
+
+  function connectGlobal() {
+    if (connected && globalMode) {
+      disconnect()
+      setTarget(undefined)
+      return
+    }
+    setWinPop(false)
+    void work('连接 DSH', async (id) => {
+      await api.desktop('connect_global', p.id)
+      if (seq.current !== id) return
+      setTarget(undefined)
+      setConnected(true)
+      await observe(id, undefined, true)
+      patch({}, '已开启全局模式', '按需切换常规桌面应用')
+    })
+  }
+
+  function selectGlobalMode() {
+    if (globalMode) {
+      setWinPop(false)
+      return
+    }
     disconnect()
     setDone('')
-    setTarget(choices.find((w) => String(w.id) === value))
+    setTarget(undefined)
+    setGlobalMode(true)
+    setWinPop(false)
   }
-  function grant() {
-    if (!target) return
+
+  function pickWindow(w: Target) {
+    if (!globalMode && target?.id === w.id) return
     disconnect()
-    patch({ allowed: allowed ? '' : target.bundle }, allowed ? '已撤销授权' : '已授权应用', target.name)
+    setDone('')
+    setGlobalMode(false)
+    setTarget(w)
   }
-  async function think(token: number, title: string, history: Step[], shot: Frame) {
+
+  function grantWindow(t = target) {
+    if (!t) return
+    disconnect()
+    patch(
+      { allowed: p.allowed === t.bundle ? '' : t.bundle },
+      p.allowed === t.bundle ? '已撤销授权' : '已授权应用',
+      t.name,
+    )
+  }
+
+  async function dispatchStep(token: number, currentJob: Job, continuous: boolean): Promise<void> {
+    const step = currentJob.steps[0]
+    setWaiting('正在执行 · ' + describe(step, true))
+    const res = await api.desktop<{ dispatched?: boolean; target?: Target | null }>(
+      'execute',
+      p.id,
+      globalMode ? undefined : targetRef.current,
+      step,
+    )
+    if (token !== seq.current) return
+    if (step.kind === 'switch' && res?.target) {
+      setTarget(res.target)
+    }
+    const activeName = targetRef.current?.name || '全局模式'
+    patch({}, activeName, '已批准并派发 · ' + describe(step, true))
+    setWaiting('正在观察窗口…')
+    await new Promise((resolve) => setTimeout(resolve, 550))
+    if (token !== seq.current) return
+    const shot = await observe(token)
+    const history = [...currentJob.history, step]
+    if (currentJob.ai) {
+      await think(token, currentJob.title, history, shot, continuous)
+      return
+    }
+    if (currentJob.steps.length > 1) {
+      const nextJob = { ...currentJob, steps: currentJob.steps.slice(1), history }
+      setJob(nextJob)
+      if (continuous) await dispatchStep(token, nextJob, true)
+    } else {
+      setJob(undefined)
+      setTask('')
+      setDone('已派发 ' + history.length + ' 步，请核对结果')
+    }
+  }
+
+  async function think(
+    token: number,
+    title: string,
+    history: Step[],
+    shot: Frame,
+    continuous = false,
+  ): Promise<void> {
     if (history.length >= 12) {
       setDone('已达到 12 步上限，请检查目标窗口后继续。')
       setJob(undefined)
-      setConsent(false)
       return
     }
-    setWaiting('DeepSeek Flash 正在判断下一步…')
-    const raw = await api.plan(context(p, title, target!, history, selectedSkill), shot)
+    setWaiting('正在判断下一步…')
+    const liveWins = globalMode ? await api.windows().catch(() => choices) : undefined
+    if (liveWins) setChoices(liveWins)
+    const raw = await api.plan(
+      context(p, title, targetRef.current, history, selectedSkill, {
+        globalMode,
+        windows: liveWins,
+      }),
+      shot,
+    )
     if (token !== seq.current) return
     const response = decision(raw)
     if ('action' in response) {
-      setJob({
+      const nextJob: Job = {
         title,
         steps: [response.action],
         reason: response.reason,
         ai: true,
         history,
         paused: false,
-      })
+      }
+      setJob(nextJob)
+      if (continuous) {
+        await dispatchStep(token, nextJob, true)
+      }
     } else {
-      const info = 'done' in response ? '模型反馈 · ' + response.done : '已停止 · ' + response.blocked
+      const info = 'done' in response ? response.done : '已停止 · ' + response.blocked
       setDone(info)
       patch({}, 'DeepSeek Flash', 'done' in response ? '模型报告已完成，待人工核对' : '模型主动停止')
-      setConsent(false)
       setJob(undefined)
     }
   }
+
   function start() {
-    if (!connected || !target || !task.trim() || locked) return
+    if (!task.trim() || locked) return
+    if (!globalMode && (!connected || !target)) {
+      setWinPop(true)
+      notify('请先在左上角选择并连接目标窗口')
+      return
+    }
     if (cloud) {
-      if (!keyReady || !consent) return
-      void work('分析任务', async (token) => think(token, task, [], await observe(token)))
+      if (!keyReady) {
+        notify('请先在设置中填写 DeepSeek API Key')
+        return
+      }
+      if (!consent) {
+        notify('请先在设置中开启「允许读屏」')
+        return
+      }
+      void work(connected ? '分析任务' : '连接 DSH', async (token) => {
+        if (globalMode && !connected) {
+          await api.desktop('connect_global', p.id)
+          if (seq.current !== token) return
+          setTarget(undefined)
+          setConnected(true)
+          patch({}, '已开启全局模式', '按需切换常规桌面应用')
+        }
+        await think(token, task, [], await observe(token, targetRef.current, globalMode), autoRun)
+      })
     } else {
+      if (globalMode && !target) {
+        notify('本地指令需要先在左上角指定一个窗口')
+        return
+      }
       try {
         queue('本地指令', [localTask(task)])
       } catch (e) {
@@ -462,11 +641,12 @@ function App({ status }: { status: Status }) {
       }
     }
   }
+
   function queue(title: string, steps: Step[]) {
-    if (!connected || !target) throw Error('请先在运行页连接目标窗口')
+    if (!connected || !target) throw Error('请先在左上角连接目标窗口')
     const safe = validate(steps)
     setPage(0)
-    setConsent(false)
+    setDrawer(false)
     setDone('')
     setJob({
       title,
@@ -477,30 +657,15 @@ function App({ status }: { status: Status }) {
       paused: false,
     })
   }
-  function approve() {
-    if (!job || job.paused || !target || busy) return
-    const step = job.steps[0]
-    void work('等待单次授权', async (token) => {
-      await api.desktop('execute', p.id, target, step)
-      if (token !== seq.current) return
-      patch({}, target.name, '已批准并派发 · ' + describe(step, true))
-      setWaiting('正在重新观察窗口…')
-      await new Promise((resolve) => setTimeout(resolve, 550))
-      if (token !== seq.current) return
-      const shot = await observe(token)
-      const history = [...job.history, step]
-      if (job.ai) {
-        await think(token, job.title, history, shot)
-        return
-      }
-      if (job.steps.length > 1) setJob({ ...job, steps: job.steps.slice(1), history })
-      else {
-        setJob(undefined)
-        setTask('')
-        setDone('已派发 ' + history.length + ' 步，请核对结果')
-      }
+
+  function approve(continuous = false) {
+    if (!job || job.paused || (!globalMode && !target) || busy) return
+    const currentJob = job
+    void work('执行操作', async (token) => {
+      await dispatchStep(token, currentJob, continuous || autoRun)
     })
   }
+
   async function scanButtons() {
     if (api.windowsHost || !connected || !target) return []
     try {
@@ -509,18 +674,23 @@ function App({ status }: { status: Status }) {
       return []
     }
   }
+
   function receiveEvents(rows: Step[]) {
     const { after, buttons } = snapshot.current
     if (rows.length <= after) return false
-    // Never guess later targets from a single sample when several events arrive together.
     const name = suggestButton(rows[after], buttons)
     if (name) setHints((h) => ({ ...h, [after]: { name, use: false } }))
     snapshot.current = { after: rows.length, buttons: [] }
     setDemo(rows)
     return true
   }
+
   function toggleRecord() {
-    if (!target) return
+    if (!target) {
+      setWinPop(true)
+      notify('请先在左上角选择并授权目标窗口')
+      return
+    }
     void work(recording ? '结束示范' : '开始示范', async (id) => {
       if (!recording) {
         const buttons = await scanButtons()
@@ -537,6 +707,7 @@ function App({ status }: { status: Status }) {
       setRecording(!recording)
     })
   }
+
   useEffect(() => {
     if (!recording || !target || busy) return
     let live = true
@@ -572,6 +743,7 @@ function App({ status }: { status: Status }) {
       clearTimeout(timer)
     }
   }, [recording, busy, target, p.id, connected])
+
   function finish() {
     if (!target || !allowed) return
     try {
@@ -587,25 +759,12 @@ function App({ status }: { status: Status }) {
       notify(msg(e))
     }
   }
-  const current = pages[page]
-  const idle = page === 0 && !connected
-  function nav(i: number) {
-    const { icon: Icon, label } = pages[i]
-    return (
-      <button
-        key={i}
-        className={'nav ' + (page === i ? 'active' : '')}
-        title={label}
-        aria-current={page === i ? 'page' : undefined}
-        onClick={() => changePage(i)}
-      >
-        <Icon />
-        <span>{label}</span>
-      </button>
-    )
-  }
+
+  const contextPreview =
+    showContext && cloud && connected && target ? context(p, task, target, [], selectedSkill) : undefined
+
   return (
-    <div className="shell">
+    <div className="canvas">
       <input
         type="file"
         hidden
@@ -615,158 +774,172 @@ function App({ status }: { status: Status }) {
           void readFile(e.target.files?.[0])
           e.target.value = ''
         }}
-      />{' '}
-      <aside>
-        <div className="brand">TeachDesk</div>
-        <button className="project" title={p.name} disabled={frozen} onClick={() => setMenu(true)}>
-          <Folder />
-          <span>{p.name}</span>
-          <ChevronsUpDown />
+      />
+
+      {/* Minimal borderless top bar */}
+      <header className={'topbar' + (isMacNative ? ' mac' : '')} data-tauri-drag-region>
+        <button
+          className="flat icon menu-btn"
+          title="展开侧边栏"
+          aria-label="展开侧边栏"
+          onClick={() => setDrawer(true)}
+        >
+          <PanelLeft />
         </button>
-        <nav>{[0, 1, 2, 4].map(nav)}</nav>
-        <div className="grow" />
-        {saved === '保存失败' && (
-          <strong className="bad" role="alert">
-            保存失败
-          </strong>
-        )}
-        {api.native && (
+
+        <div className="target-wrap" ref={winWrap}>
           <button
-            className="nav"
-            title="快速输入"
-            onClick={() => api.showQuick().catch((e) => notify(msg(e)))}
+            className="target-trigger"
+            disabled={frozen}
+            onClick={() => {
+              if (!winPop) void refresh()
+              setWinPop((v) => !v)
+            }}
           >
-            <Keyboard />
-            <span>快速输入</span>
-            {status.shortcuts && <kbd>{api.windowsHost ? 'Ctrl ⇧ J' : '⇧⌘J'}</kbd>}
+            <span className={'dot ' + (connected ? 'on' : '')} />
+            {target?.icon ? (
+              <img className="app-icon" src={target.icon} alt="" />
+            ) : globalMode ? (
+              <Globe />
+            ) : null}
+            <span>
+              {globalMode ? (target ? '自动 · ' + target.name : '自动模式') : target ? target.name : '选择窗口'}
+            </span>
+            <ChevronDown />
           </button>
-        )}
-        {nav(3)}
-      </aside>
-      <main key={page}>
-        <article className={idle ? 'idle' : ''}>
-          <div className="title">
-            <h1>{job ? '任务确认' : page === 0 ? '新任务' : current.label}</h1>
-            <div className="grow" />
-            {page === 0 && !locked && !connected && api.native && status.dsh && (
+
+          {winPop && (
+            <div className="popover">
               <button
-                className="flat"
-                onClick={() =>
-                  work('检查权限', async (token) => {
-                    const result = await api.desktop<Permissions>('check', p.id)
-                    if (token === seq.current) setPerms(result)
-                  })
-                }
+                className={'pop-item ' + (globalMode ? 'active' : '')}
+                onClick={selectGlobalMode}
               >
-                <ShieldCheck />
-                检查权限
+                <Globe />
+                <span>自动模式（跨应用）</span>
+                {globalMode && <Check />}
               </button>
-            )}
-            {locked && (
-              <button className="stop" onClick={cancel} title="停止">
-                <CircleStop />
-                停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
-              </button>
-            )}
-          </div>
-          {page === 0 && !connected && perms && (
-            <div className="row permissions">
-              <span>
-                {api.windowsHost ? '窗口控制' : '辅助功能'} {perms.accessibility ? '已开启' : '未授权'}
-              </span>
-              <span>
-                {api.windowsHost ? '窗口截图' : '屏幕录制'} {perms.screenRecording ? '已开启' : '未授权'}
-              </span>
-              <div className="grow" />
-              {!api.windowsHost && (
-                <button className="flat" onClick={() => api.revealHelper().catch((e) => notify(msg(e)))}>
-                  定位授权程序
-                  <ArrowUpRight />
-                </button>
-              )}
-              <button className="flat" title="收起" onClick={() => setPerms(undefined)}>
-                <X />
-              </button>
-            </div>
-          )}
-          {page <= 1 && !job && (
-            <section className={page === 0 ? 'taskPanel' : 'targetOnly'}>
-              <div className="target row">
-                <Monitor />
-                <div className="selector grow">
-                  <select
-                    className="grow"
-                    aria-label="目标窗口"
-                    disabled={frozen}
-                    value={target?.id || ''}
-                    onChange={(e) => selectWindow(e.target.value)}
-                  >
-                    <option value="">{api.native ? '选择窗口' : '选择窗口（仅桌面端）'}</option>
-                    {api.native && !choices.length && <option disabled>暂无可用窗口</option>}
-                    {choices.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                        {choices.filter((other) => other.pid === w.pid).length > 1 &&
-                          ' · ' + w.width + ' × ' + w.height}{' '}
-                        · #{w.id}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown />
-                </div>
+              <div className="pop-sep" />
+              <div className="popover-head">
+                <span>指定窗口</span>
                 <button
                   className="flat icon"
                   title="刷新窗口"
-                  disabled={frozen}
                   onClick={() => {
-                    disconnect()
-                    setTarget(undefined)
                     void refresh()
                   }}
                 >
                   <RefreshCw />
                 </button>
-                {target && !allowed && (
-                  <button disabled={frozen} className="primary" onClick={grant}>
-                    {p.allowed ? '更换授权应用' : '授权此应用'}
-                  </button>
-                )}
-                {allowed && (
-                  <>
-                    <button
-                      className="flat"
-                      title="切到前台"
-                      disabled={locked}
-                      onClick={() =>
-                        work('请求切换应用', async (token) => {
-                          await api.activate(p.id, target!)
-                          if (token === seq.current) patch({}, '已验证前台应用', target!.name)
-                        })
-                      }
-                    >
-                      <ArrowUpRight />
-                    </button>
-                    <button disabled={locked} className={connected ? '' : 'primary'} onClick={connect}>
-                      {connected ? '断开 DSH' : '连接 DSH'}
-                    </button>
-                  </>
-                )}
               </div>
-              {target && !allowed && p.allowed && (
-                <p className="notice">将替换 {api.appLabel(p.allowed)} 的授权</p>
+              <div className="popover-list">
+                {!choices.length && (
+                  <div className="pop-empty">{api.native ? '暂无可用窗口' : '仅桌面端可用'}</div>
+                )}
+                {choices.map((w) => (
+                  <button
+                    key={w.id}
+                    className={'pop-item ' + (!globalMode && target?.id === w.id ? 'active' : '')}
+                    onClick={() => pickWindow(w)}
+                  >
+                    {w.icon && <img className="app-icon" src={w.icon} alt="" />}
+                    <span>
+                      {w.name}
+                      {choices.filter((o) => o.pid === w.pid).length > 1 ? ` · ${w.width}×${w.height}` : ''}
+                    </span>
+                    {!globalMode && target?.id === w.id && <Check />}
+                  </button>
+                ))}
+              </div>
+              {globalMode ? (
+                <>
+                  <div className="pop-sep" />
+                  <div className="pop-actions">
+                    <button
+                      className={(connected ? '' : 'primary ') + 'grow'}
+                      onClick={connectGlobal}
+                    >
+                      {connected ? '断开全局连接' : '连接全局模式'}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                target && (
+                  <>
+                    <div className="pop-sep" />
+                    <div className="pop-actions">
+                      {!allowed ? (
+                        <button className="primary grow" onClick={() => grantWindow(target)}>
+                          {p.allowed ? '更换授权应用' : '授权此应用'}
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            className="flat icon"
+                            title="切到前台"
+                            onClick={() => {
+                              setWinPop(false)
+                              void work('请求切换应用', async (token) => {
+                                await api.activate(p.id, target)
+                                if (token === seq.current) patch({}, '已验证前台应用', target.name)
+                              })
+                            }}
+                          >
+                            <ArrowUpRight />
+                          </button>
+                          <button
+                            className={(connected ? '' : 'primary ') + 'grow'}
+                            onClick={() => connectWindow(target)}
+                          >
+                            {connected ? '断开连接' : '连接窗口'}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )
               )}
-              {page === 0 && (
-                <div className="composer">
+            </div>
+          )}
+        </div>
+
+        {inProject && (
+          <button
+            className="micro-chip"
+            disabled={frozen}
+            title="退出当前项目，回到通用模式"
+            onClick={() => switchProject(globalSpace.id)}
+          >
+            <Folder />
+            {p.name}
+            <X />
+          </button>
+        )}
+
+        <div className="grow" />
+
+        {locked && (
+          <button className="stop" onClick={cancel} title="停止">
+            <CircleStop />
+            停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
+          </button>
+        )}
+      </header>
+
+      <main key={page}>
+        {page === 0 && (
+          <div className="home">
+            <div className="home-inner">
+              <h1 className="hero">{job ? '确认操作' : '想做什么？'}</h1>
+
+              {!job && (
+                <section className="composer-card">
                   <textarea
                     aria-label="输入任务"
                     disabled={locked}
                     value={task}
                     maxLength={1500}
-                    placeholder={cloud ? '输入任务…' : '本地指令，如「向下滚动 3 行」'}
-                    onChange={(e) => {
-                      setTask(e.target.value)
-                      setConsent(false)
-                    }}
+                    placeholder={cloud ? '描述操作…' : '输入本地指令，如「向下滚动 3 行」…'}
+                    onChange={(e) => setTask(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault()
@@ -774,90 +947,169 @@ function App({ status }: { status: Status }) {
                       }
                     }}
                   />
-                  <div className="row actions">
-                    <div className="mode selector">
+                  <div className="composer-bar">
+                    <div className="plus-wrap" ref={plusWrap}>
+                      <button
+                        type="button"
+                        className="flat icon plus-btn"
+                        title="更多选项"
+                        aria-label="更多选项"
+                        disabled={locked}
+                        onClick={() => setPlusPop((v) => !v)}
+                      >
+                        <Plus />
+                      </button>
+
+                      {plusPop && (
+                        <div className="popover up">
+                          <button
+                            className="pop-item"
+                            onClick={() => {
+                              setPlusPop(false)
+                              changePage(1)
+                            }}
+                          >
+                            <MousePointer2 />
+                            <span>录制示范</span>
+                          </button>
+                          {cloud && connected && (
+                            <button
+                              className={'pop-item ' + (autoRun ? 'active' : '')}
+                              onClick={() => {
+                                setAutoRun((v) => !v)
+                                setPlusPop(false)
+                              }}
+                            >
+                              <Zap />
+                              <span>{autoRun ? '关闭连续执行' : '开启连续执行'}</span>
+                            </button>
+                          )}
+                          {connected && frame && (
+                            <button
+                              className={'pop-item ' + (showPreview ? 'active' : '')}
+                              onClick={() => {
+                                setShowPreview((v) => !v)
+                                setPlusPop(false)
+                              }}
+                            >
+                              <Eye />
+                              <span>{showPreview ? '隐藏窗口预览' : '查看窗口预览'}</span>
+                            </button>
+                          )}
+                          {cloud && connected && (
+                            <button
+                              className={'pop-item ' + (showContext ? 'active' : '')}
+                              onClick={() => {
+                                setShowContext((v) => !v)
+                                setPlusPop(false)
+                              }}
+                            >
+                              <FileText />
+                              <span>{showContext ? '隐藏参考内容' : '查看参考内容'}</span>
+                            </button>
+                          )}
+                          {cloud && connected && availableSkills.length > 0 && (
+                            <>
+                              <div className="pop-sep" />
+                              <div className="popover-head">
+                                <span>引用技能</span>
+                              </div>
+                              {availableSkills.map((s) => (
+                                <button
+                                  key={s.id}
+                                  className={'pop-item ' + (selectedSkill?.id === s.id ? 'active' : '')}
+                                  onClick={() => {
+                                    chooseSkill(selectedSkill?.id === s.id ? '' : s.id)
+                                    setPlusPop(false)
+                                  }}
+                                >
+                                  <Layers />
+                                  <span>{s.name}</span>
+                                  {selectedSkill?.id === s.id && <Check />}
+                                </button>
+                              ))}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {autoRun && cloud && (
+                      <button
+                        type="button"
+                        className="micro-chip"
+                        onClick={() => setAutoRun(false)}
+                        title="点击关闭连续执行"
+                      >
+                        <Zap />
+                        连续执行
+                        <X />
+                      </button>
+                    )}
+
+                    {selectedSkill && cloud && (
+                      <button
+                        type="button"
+                        className="micro-chip"
+                        onClick={() => chooseSkill('')}
+                        title="移除引用技能"
+                      >
+                        {selectedSkill.name}
+                        <X />
+                      </button>
+                    )}
+
+                    <div className="grow" />
+
+                    <div className="mode-wrap">
                       <select
                         aria-label="执行方式"
                         value={cloud ? 'ai' : 'local'}
                         disabled={locked}
                         onChange={(e) => {
                           setCloud(e.target.value === 'ai')
-                          setConsent(false)
                           chooseSkill('')
                         }}
                       >
-                        <option value="ai">DeepSeek Flash</option>
-                        <option value="local">本地指令</option>
+                        <option value="ai">Flash</option>
+                        <option value="local">本地</option>
                       </select>
                       <ChevronDown />
                     </div>
-                    {cloud && connected && availableSkills.length > 0 && (
-                      <select
-                        className="reference"
-                        aria-label="示范参考"
-                        disabled={locked}
-                        value={selectedSkill?.id || ''}
-                        onChange={(e) => {
-                          chooseSkill(e.target.value)
-                          setConsent(false)
-                        }}
-                      >
-                        <option value="">不附加示范</option>
-                        {availableSkills.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    <div className="grow" />
-                    {!keyReady && cloud && (
-                      <button className="flat key" title="填写 API Key" onClick={() => changePage(3)}>
-                        <KeyRound />
-                        填写密钥
-                      </button>
-                    )}
+
                     <button
                       className="send primary"
                       title="开始任务"
-                      disabled={locked || !connected || !task.trim() || (cloud && (!consent || !keyReady))}
+                      disabled={
+                        locked ||
+                        !task.trim() ||
+                        ((connected || globalMode) && cloud && (!consent || !keyReady))
+                      }
                       onClick={start}
                     >
                       <ArrowUp />
                     </button>
                   </div>
+                </section>
+              )}
+
+              {api.native && !status.dsh && <p className="quiet-row">未检测到 DSH 运行环境</p>}
+
+              {!job && cloud && !keyReady && !locked && (
+                <div className="quiet-row">
+                  <span>未配置 API Key</span>
+                  <button className="quiet-link" onClick={() => changePage(3)}>
+                    去设置
+                  </button>
                 </div>
               )}
-            </section>
-          )}
-          {page === 0 && (
-            <>
-              {api.native && !status.dsh && <p role="alert">未安装 DSH</p>}
-              {cloud && connected && target && !locked && (
-                <ContextPreview p={p} target={target} task={task} skill={selectedSkill} />
-              )}
-              {cloud && keyReady && connected && !locked && (
-                <label className="inline cloud">
-                  <input
-                    type="checkbox"
-                    disabled={locked}
-                    checked={consent}
-                    onChange={(e) => setConsent(e.target.checked)}
-                  />
-                  允许 DeepSeek 接收窗口
-                  {frame?.mimeType === 'text/plain' ? '控件文本' : '截图'}
-                  、任务、项目参考内容与本次步骤，可能计费。
-                </label>
-              )}
+
               {job && (
-                <section className="box stack approval">
-                  <div className="row">
-                    <ShieldCheck />
-                    <h3>
-                      {job.paused
-                        ? '已暂停'
-                        : '第 ' + (job.history.length + 1) + ' 步 · ' + target?.name + ' · #' + target?.id}
-                    </h3>
+                <section className="step-card">
+                  <div className="row split">
+                    <span className="step-meta">
+                      {job.paused ? '已暂停' : `第 ${job.history.length + 1} 步 · ${target?.name}`}
+                    </span>
                   </div>
                   <strong>{describe(job.steps[0])}</strong>
                   {job.ai && <p>{job.reason}</p>}
@@ -866,67 +1118,146 @@ function App({ status }: { status: Status }) {
                       {job.paused ? <Play /> : <Pause />}
                       {job.paused ? '继续' : '暂停'}
                     </button>
-                    <button className="primary" disabled={busy || job.paused} onClick={approve}>
-                      确认操作
-                      <ArrowUpRight />
+                    {!autoRun && (
+                      <button
+                        disabled={busy || job.paused}
+                        title="执行本步并连续完成后续步骤，适合菜单类操作"
+                        onClick={() => approve(true)}
+                      >
+                        <Zap />
+                        连续完成
+                      </button>
+                    )}
+                    <button className="primary" disabled={busy || job.paused} onClick={() => approve(false)}>
+                      确认执行
                     </button>
                   </div>
                 </section>
               )}
-            </>
-          )}
-          {busy && <p className="info">{waiting}…</p>}
-          {done && (
-            <div className="info row">
-              <CheckCircle2 />
-              {done}
-            </div>
-          )}
-          {page === 1 && (
-            <section className="box stack">
-              <div className="row split">
-                <h3 className="row">
-                  {recording ? '正在记录 · ' + target?.name + ' · ' + demo.length + '/20' : '操作步骤'}
-                </h3>
-                <div className="row">
-                  {allowed && !recording && demo.length < 20 && (
-                    <button className="flat" disabled={busy} onClick={() => setAdding(!adding)}>
-                      {adding ? '收起' : '手动添加'}
-                    </button>
-                  )}
-                  {(recording || !demo.length) && (
-                    <button
-                      className="primary"
-                      title="记录点击和滚动"
-                      disabled={busy || !allowed || (!!demo.length && !recording)}
-                      onClick={toggleRecord}
-                    >
-                      {recording ? <CircleStop /> : <CircleDot />}
-                      {recording ? '结束录制' : '开始录制'}
-                    </button>
-                  )}
+
+              {busy && <div className="status-pill">{waiting}…</div>}
+
+              {done && (
+                <div className="status-pill">
+                  <CheckCircle2 />
+                  <span>{done}</span>
                 </div>
-              </div>
-              {!recording && adding && (
-                <>
-                  <div className="row">
-                    <StepFields s={stroke} change={setStroke} />
-                    <button
-                      disabled={busy || !allowed || demo.length >= 20}
-                      onClick={() => {
-                        try {
-                          setDemo(validate([...demo, stroke], true))
-                          setAdding(false)
-                        } catch (e) {
-                          notify(msg(e))
-                        }
-                      }}
-                    >
-                      <Plus />
-                      补充一步
+              )}
+
+              {contextPreview && (
+                <section className="box stack" style={{ width: '100%' }}>
+                  <div className="row split">
+                    <h3>参考内容</h3>
+                    <button className="flat icon" onClick={() => setShowContext(false)}>
+                      <X />
                     </button>
                   </div>
-                </>
+                  <p>{contextPreview.prompt || '未设置系统提示词'}</p>
+                  {contextPreview.knowledge.length > 0 && (
+                    <p>{contextPreview.knowledge.join('\n')}</p>
+                  )}
+                </section>
+              )}
+
+              {showPreview && connected && frame && (
+                <section className="box stack" style={{ width: '100%' }}>
+                  <div className="row split">
+                    <h3>{frame.mimeType === 'text/plain' ? '控件预览' : '窗口预览'}</h3>
+                    <div className="row">
+                      <button
+                        className="flat"
+                        disabled={locked}
+                        onClick={() =>
+                          work('观察窗口', async (token) => {
+                            await observe(token)
+                          })
+                        }
+                      >
+                        <RefreshCw />
+                        刷新
+                      </button>
+                      <button className="flat icon" onClick={() => setShowPreview(false)}>
+                        <X />
+                      </button>
+                    </div>
+                  </div>
+                  {frame.mimeType === 'text/plain' ? (
+                    <pre>{frame.data}</pre>
+                  ) : (
+                    <div
+                      className="screen"
+                      onClick={(e) => {
+                        if (locked) return
+                        const r = e.currentTarget.getBoundingClientRect()
+                        const pos = point((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height)
+                        setCloud(false)
+                        setTask('点击 ' + pos.x + ',' + pos.y)
+                      }}
+                    >
+                      <img src={'data:' + frame.mimeType + ';base64,' + frame.data} alt="窗口截图" />
+                      {job && 'x' in job.steps[0] && (
+                        <span
+                          className="cross"
+                          style={{ left: job.steps[0].x / 10 + '%', top: job.steps[0].y / 10 + '%' }}
+                        />
+                      )}
+                    </div>
+                  )}
+                </section>
+              )}
+            </div>
+          </div>
+        )}
+
+        {page === 1 && (
+          <div className="page-wrap">
+            <div className="page-head">
+              <h1>示范教学</h1>
+              <div className="row">
+                {allowed && !recording && demo.length < 20 && (
+                  <button className="flat" disabled={busy} onClick={() => setAdding(!adding)}>
+                    {adding ? '收起' : '手动添加'}
+                  </button>
+                )}
+                {(recording || !demo.length) && (
+                  <button
+                    className="primary"
+                    disabled={busy || (!!demo.length && !recording)}
+                    onClick={toggleRecord}
+                  >
+                    {recording ? <CircleStop /> : <CircleDot />}
+                    {recording ? '结束录制' : '开始录制'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <section className="box stack">
+              <h3>
+                {recording
+                  ? `正在记录 · ${target?.name} · ${demo.length}/20`
+                  : demo.length
+                    ? `已记录 ${demo.length} 步`
+                    : '点击上方「开始录制」并在目标窗口中演示操作'}
+              </h3>
+              {!recording && adding && (
+                <div className="row">
+                  <StepFields s={stroke} change={setStroke} />
+                  <button
+                    disabled={busy || !allowed || demo.length >= 20}
+                    onClick={() => {
+                      try {
+                        setDemo(validate([...demo, stroke], true))
+                        setAdding(false)
+                      } catch (e) {
+                        notify(msg(e))
+                      }
+                    }}
+                  >
+                    <Plus />
+                    补充一步
+                  </button>
+                </div>
               )}
               {demo.map((step, i) => (
                 <div key={i} className="line taught">
@@ -954,7 +1285,7 @@ function App({ status }: { status: Status }) {
                     onChange={(e) => annotate(e.target.value)}
                   />
                   <div className="row end">
-                    <button onClick={clearDemo}>清空示范</button>
+                    <button onClick={clearDemo}>清空</button>
                     <button
                       onClick={() => {
                         const keep = { ...hints }
@@ -972,63 +1303,21 @@ function App({ status }: { status: Status }) {
                 </>
               )}
             </section>
-          )}
-          {page <= 1 && connected && frame && (
-            <section className="box stack">
-              <div className="row split">
-                <h3 className="row">{frame.mimeType === 'text/plain' ? '控件预览' : '窗口预览'}</h3>
-                <button
-                  disabled={locked}
-                  onClick={() =>
-                    work('观察窗口', async (token) => {
-                      await observe(token)
-                    })
-                  }
-                >
-                  <RefreshCw />
-                  重新观察
-                </button>
-              </div>
-              {frame.mimeType === 'text/plain' ? (
-                <pre>{frame.data}</pre>
-              ) : (
-                <>
-                  <div
-                    className="screen"
-                    onClick={(e) => {
-                      if (locked) return
-                      const r = e.currentTarget.getBoundingClientRect()
-                      const pos = point((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height)
-                      if (page === 1) {
-                        setAdding(true)
-                        setStroke({ kind: 'click', ...pos })
-                      } else {
-                        setConsent(false)
-                        setCloud(false)
-                        setTask('点击 ' + pos.x + ',' + pos.y)
-                      }
-                    }}
-                  >
-                    <img src={'data:' + frame.mimeType + ';base64,' + frame.data} alt="所选窗口最新截图" />
-                    {job && 'x' in job.steps[0] && (
-                      <span
-                        className="cross"
-                        style={{ left: job.steps[0].x / 10 + '%', top: job.steps[0].y / 10 + '%' }}
-                      />
-                    )}
-                  </div>
-                </>
-              )}
-            </section>
-          )}
-          {page === 2 && (
+          </div>
+        )}
+
+        {page === 2 && (
+          <div className="page-wrap">
+            <div className="page-head">
+              <h1>技能</h1>
+            </div>
             <Studio
               {...{ draft, setDraft, notify }}
               skills={p.skills}
               teach={() => changePage(1)}
               bundle={p.allowed}
               run={(s, steps) => {
-                if (s.bundle !== target?.bundle) throw Error('请先在运行页连接 ' + api.appLabel(s.bundle))
+                if (s.bundle !== target?.bundle) throw Error('请先在左上角连接 ' + api.appLabel(s.bundle))
                 queue(s.name, steps)
               }}
               save={(s) => {
@@ -1039,91 +1328,204 @@ function App({ status }: { status: Status }) {
                 )
                 setDraft(undefined)
               }}
+              remove={(id) => {
+                const targetSkill = p.skills.find((x) => x.id === id)
+                patch({ skills: p.skills.filter((x) => x.id !== id) }, '删除技能', targetSkill?.name || '')
+                notify('已删除技能')
+              }}
             />
-          )}
-          {page === 3 && (
-            <>
-              <ModelSettings
-                ready={keyReady}
-                update={(v) => {
-                  setKeyReady(v)
-                  setCloud(v)
-                }}
-                notify={notify}
-              />
+          </div>
+        )}
+
+        {page === 3 && (
+          <div className="page-wrap">
+            <div className="page-head">
+              <h1>设置</h1>
+              {api.native && status.dsh && (
+                <button
+                  className="flat"
+                  onClick={() =>
+                    work('检查权限', async (token) => {
+                      const result = await api.desktop<Permissions>('check', p.id)
+                      if (token === seq.current) setPerms(result)
+                    })
+                  }
+                >
+                  <ShieldCheck />
+                  检查权限
+                </button>
+              )}
+            </div>
+
+            {perms && (
               <section className="box stack">
-                <div className="row">
-                  <h3>项目</h3>
-                  <div className="grow" />
-                  <button onClick={() => setMenu(true)}>管理项目</button>
+                <div className="row split">
+                  <div className="row">
+                    <span>
+                      {api.windowsHost ? '窗口控制' : '辅助功能'} {perms.accessibility ? '已开启' : '未授权'}
+                    </span>
+                    <span>
+                      {api.windowsHost ? '窗口截图' : '屏幕录制'} {perms.screenRecording ? '已开启' : '未授权'}
+                    </span>
+                  </div>
+                  {!api.windowsHost && (
+                    <button
+                      className="flat"
+                      onClick={() =>
+                        api
+                          .revealHelper()
+                          .then(() =>
+                            notify('已打开 Finder 和屏幕录制设置：直接把 DSH Computer Use.app 拖进权限列表即可'),
+                          )
+                          .catch((e) => notify(msg(e)))
+                      }
+                    >
+                      定位授权程序
+                      <ArrowUpRight />
+                    </button>
+                  )}
                 </div>
+                {!api.windowsHost && !perms.screenRecording && (
+                  <p>
+                    macOS 选文件弹窗默认隐藏 .teachdesk 目录：点击「定位授权程序」后，直接把 Finder
+                    里选中的 DSH Computer Use.app 拖进「屏幕录制」列表（或在点 + 后按 ⇧⌘. 显示隐藏目录）。
+                  </p>
+                )}
+              </section>
+            )}
+
+            <section className="box stack">
+              <div className="row split">
+                <h3>外观主题</h3>
+                <div className="segmented" role="radiogroup" aria-label="外观主题">
+                  <button
+                    type="button"
+                    className={theme === 'system' ? 'active' : ''}
+                    onClick={() => setTheme('system')}
+                  >
+                    <Monitor />
+                    跟随系统
+                  </button>
+                  <button
+                    type="button"
+                    className={theme === 'light' ? 'active' : ''}
+                    onClick={() => setTheme('light')}
+                  >
+                    <Sun />
+                    浅色
+                  </button>
+                  <button
+                    type="button"
+                    className={theme === 'dark' ? 'active' : ''}
+                    onClick={() => setTheme('dark')}
+                  >
+                    <Moon />
+                    暗色
+                  </button>
+                </div>
+              </div>
+              <label className="inline">
+                <input
+                  type="checkbox"
+                  checked={consent}
+                  onChange={(e) => setConsent(e.target.checked)}
+                />
+                <span>允许 DeepSeek Flash 读取当前窗口截图、控件文本与任务信息</span>
+              </label>
+            </section>
+
+            <ModelSettings
+              ready={keyReady}
+              update={(v) => {
+                setKeyReady(v)
+                setCloud(v)
+              }}
+              notify={notify}
+            />
+
+            <section className="box stack">
+              <div className="row split">
+                <h3>{inProject ? '当前项目' : '偏好与授权'}</h3>
+                {inProject && (
+                  <button className="flat" onClick={() => switchProject(globalSpace.id)}>
+                    退出项目
+                  </button>
+                )}
+              </div>
+              {inProject && (
                 <label>
-                  名称
+                  项目名称
                   <input
                     value={p.name}
                     maxLength={100}
                     onChange={(e) => patch({ name: e.target.value })}
-                    onBlur={() => patch({ name: p.name.trim() || '桌面助手' })}
+                    onBlur={() => patch({ name: p.name.trim() || '未命名项目' })}
                   />
                 </label>
-                <label>
-                  系统提示词
-                  <textarea
-                    rows={4}
-                    maxLength={4000}
-                    value={p.prompt}
-                    onChange={(e) => patch({ prompt: e.target.value })}
-                  />
-                </label>
-                <label>
-                  知识库
-                  <textarea
-                    rows={5}
-                    placeholder="每行一条"
-                    maxLength={30000}
-                    value={p.knowledge}
-                    onChange={(e) => patch({ knowledge: e.target.value })}
-                  />
-                </label>
-                <div className="row split">
-                  <p>已授权应用 · {api.appLabel(p.allowed) || '无'}</p>
-                  {p.allowed && (
-                    <button
-                      onClick={() => {
-                        disconnect()
-                        setTarget(undefined)
-                        patch({ allowed: '' }, '撤销权限', api.appLabel(p.allowed))
-                      }}
-                    >
-                      撤销授权
-                    </button>
-                  )}
-                </div>{' '}
-              </section>
-              <section className="box stack">
-                <h3>导出项目</h3>
-                <div className="row split">
-                  <label className="inline">
-                    <input
-                      type="checkbox"
-                      checked={withContext}
-                      onChange={(e) => include(e.target.checked)}
-                    />
-                    包含提示词和知识库
-                  </label>
+              )}
+              <label>
+                系统提示词
+                <textarea
+                  rows={4}
+                  maxLength={4000}
+                  value={p.prompt}
+                  onChange={(e) => patch({ prompt: e.target.value })}
+                />
+              </label>
+              <label>
+                知识库
+                <textarea
+                  rows={4}
+                  placeholder="每行一条"
+                  maxLength={30000}
+                  value={p.knowledge}
+                  onChange={(e) => patch({ knowledge: e.target.value })}
+                />
+              </label>
+              <div className="row split">
+                <p>已授权应用 · {api.appLabel(p.allowed) || '无'}</p>
+                {p.allowed && (
                   <button
-                    onClick={() =>
-                      api.exportCopy('project', api.projectText(p, withContext)).catch((e) => notify(msg(e)))
-                    }
+                    onClick={() => {
+                      disconnect()
+                      setTarget(undefined)
+                      patch({ allowed: '' }, '撤销权限', api.appLabel(p.allowed))
+                    }}
                   >
-                    <Download />
-                    导出 YAML
+                    撤销授权
                   </button>
-                </div>
+                )}
+              </div>
+            </section>
+
+            {inProject && (
+              <section className="box row split">
+                <label className="inline">
+                  <input
+                    type="checkbox"
+                    checked={withContext}
+                    onChange={(e) => include(e.target.checked)}
+                  />
+                  导出包含提示词和知识库
+                </label>
+                <button
+                  onClick={() =>
+                    api.exportCopy('project', api.projectText(p, withContext)).catch((e) => notify(msg(e)))
+                  }
+                >
+                  <Download />
+                  导出 YAML
+                </button>
               </section>
-            </>
-          )}
-          {page === 4 && (
+            )}
+          </div>
+        )}
+
+        {page === 4 && (
+          <div className="page-wrap">
+            <div className="page-head">
+              <h1>历史</h1>
+            </div>
             <section className="box">
               {!p.history.length ? (
                 <div className="empty">
@@ -1142,26 +1544,154 @@ function App({ status }: { status: Status }) {
                 ))
               )}
             </section>
-          )}
-        </article>
+          </div>
+        )}
       </main>
+
+      {/* Collapsible slide-over drawer */}
+      <div
+        className={'drawer-mask' + (drawer ? ' open' : '')}
+        aria-hidden={!drawer}
+        onClick={() => setDrawer(false)}
+      >
+        <aside className={'drawer' + (isMacNative ? ' mac' : '')} onClick={(e) => e.stopPropagation()}>
+          <div className="drawer-top" data-tauri-drag-region>
+            <button className="flat icon" onClick={() => setDrawer(false)} title="收起侧边栏" aria-label="收起侧边栏">
+              <PanelLeft />
+            </button>
+          </div>
+            <button
+              className="drawer-nav drawer-new"
+              onClick={() => {
+                if (inProject) switchProject(globalSpace.id)
+                setTask('')
+                setDone('')
+                changePage(0)
+              }}
+            >
+              <Plus />
+              <span>新任务</span>
+            </button>
+            <button className={'drawer-nav ' + (page === 2 ? 'active' : '')} onClick={() => changePage(2)}>
+              <Layers />
+              <span>技能</span>
+            </button>
+            <button className={'drawer-nav ' + (page === 1 ? 'active' : '')} onClick={() => changePage(1)}>
+              <MousePointer2 />
+              <span>示范</span>
+            </button>
+            <button className={'drawer-nav ' + (page === 4 ? 'active' : '')} onClick={() => changePage(4)}>
+              <History />
+              <span>历史</span>
+            </button>
+
+            <div className="pop-sep" />
+            <div className="drawer-section-head">
+              <span>项目</span>
+              <button
+                className="flat icon"
+                disabled={frozen}
+                title="新建或导入项目"
+                onClick={() => {
+                  setDrawer(false)
+                  setMenu(true)
+                }}
+              >
+                <Plus />
+              </button>
+            </div>
+            {userProjects.length === 0 ? (
+              <button
+                className="drawer-nav drawer-muted"
+                disabled={frozen}
+                onClick={() => {
+                  setDrawer(false)
+                  setMenu(true)
+                }}
+              >
+                <Folder />
+                <span>新建项目</span>
+              </button>
+            ) : (
+              userProjects.map((q) => (
+                <div key={q.id} className="row">
+                  <button
+                    className={'drawer-nav grow ' + (p.id === q.id ? 'active' : '')}
+                    disabled={frozen}
+                    onClick={() => switchProject(q.id)}
+                  >
+                    <Folder />
+                    <span>{q.name}</span>
+                  </button>
+                  <button
+                    className="danger-ghost"
+                    title="删除项目"
+                    aria-label="删除项目"
+                    disabled={frozen}
+                    onClick={() => removeProject(q.id)}
+                  >
+                    <Trash2 />
+                  </button>
+                </div>
+              ))
+            )}
+
+            <div className="grow" />
+
+            {saved === '保存失败' && <p className="quiet-row">保存失败</p>}
+
+            {api.native && (
+              <button
+                className="drawer-nav"
+                onClick={() => {
+                  setDrawer(false)
+                  api.showQuick().catch((e) => notify(msg(e)))
+                }}
+              >
+                <Keyboard />
+                <span>快速输入</span>
+                {status.shortcuts && <kbd>{api.windowsHost ? 'Ctrl ⇧ J' : '⇧⌘J'}</kbd>}
+              </button>
+            )}
+
+          <button className={'drawer-nav ' + (page === 3 ? 'active' : '')} onClick={() => changePage(3)}>
+            <Settings />
+            <span>设置</span>
+          </button>
+        </aside>
+      </div>
+
+      {/* Project management modal */}
       {menu && (
         <div className="overlay" onClick={() => setMenu(false)}>
           <section className="modal stack" onClick={(e) => e.stopPropagation()}>
             <div className="row split">
-              <h2>切换项目</h2>
-              <button className="flat" title="关闭" onClick={() => setMenu(false)}>
+              <h2>新建项目</h2>
+              <button className="flat icon" title="关闭" onClick={() => setMenu(false)}>
                 <X />
               </button>
             </div>
-            {ws.projects.map((q) => (
-              <button key={q.id} className="project" onClick={() => switchProject(q.id)}>
-                <Folder />
-                {q.name}
-                <div className="grow" />
-                {p.id === q.id && <Check />}
-              </button>
-            ))}
+            {userProjects.length > 0 && (
+              <div className="stack">
+                {userProjects.map((q) => (
+                  <div key={q.id} className="row">
+                    <button className="project grow" onClick={() => switchProject(q.id)}>
+                      <Folder />
+                      <span>{q.name}</span>
+                      {p.id === q.id && <Check />}
+                    </button>
+                    <button
+                      className="danger-ghost"
+                      title="删除项目"
+                      aria-label="删除项目"
+                      onClick={() => removeProject(q.id)}
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <form
               className="row"
               onSubmit={(e) => {
@@ -1192,6 +1722,7 @@ function App({ status }: { status: Status }) {
           </section>
         </div>
       )}
+
       {message && (
         <div role="status" className="toast" onClick={() => setMessage('')}>
           {message}
@@ -1200,6 +1731,8 @@ function App({ status }: { status: Status }) {
     </div>
   )
 }
+
+applyTheme(readTheme())
 const root = createRoot(document.getElementById('root')!)
 if (api.isQuick) root.render(<Quick />)
 else

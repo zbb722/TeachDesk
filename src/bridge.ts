@@ -24,9 +24,19 @@ export async function load() {
   const info = native
     ? await invoke<{ doc: string; shortcuts: boolean; dsh: boolean; key: boolean }>('load')
     : { doc: localStorage.getItem(key), shortcuts: false, dsh: false, key: false }
-  const p = project('桌面助手')
-  const data: Workspace = info.doc ? JSON.parse(info.doc) : { projects: [p], current: p.id }
+  const base: Project = { ...project('通用'), standalone: true }
+  const data: Workspace = info.doc ? JSON.parse(info.doc) : { projects: [base], current: base.id }
   if (!data.projects.some((p) => p.id === data.current)) throw Error('项目索引异常，已停止自动保存')
+  if (!data.projects.some((p) => p.standalone)) {
+    if (
+      data.projects.length === 1 &&
+      (data.projects[0].name === '桌面助手' || data.projects[0].name === '默认项目')
+    ) {
+      data.projects[0].standalone = true
+    } else {
+      data.projects.unshift(base)
+    }
+  }
   return { ...info, data }
 }
 let writes = Promise.resolve()

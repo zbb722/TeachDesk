@@ -17,7 +17,7 @@ use windows_sys::Win32::{
 };
 
 pub(super) const PROVIDER: &str = "cua-mcp-provider-windows";
-pub(super) const KEYBOARD: &str = "surface";
+pub(super) const KEYBOARD: &str = "activeSurface";
 
 struct Owned(HANDLE);
 impl Drop for Owned {
@@ -162,6 +162,7 @@ unsafe fn target(hwnd: HWND) -> Option<Target> {
         bundle: identity(&path),
         width: (rect.right - rect.left) as u32,
         height: (rect.bottom - rect.top) as u32,
+        icon: None,
     })
 }
 

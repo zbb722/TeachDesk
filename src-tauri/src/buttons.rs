@@ -26,7 +26,7 @@ pub fn valid_name(name: &str) -> bool {
 pub fn parse(view: &Value) -> Vec<Button> {
     static ROW: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"^\s*- (?:\[(\d+)\] )?AXButton ((?:[A-Za-z0-9_=]+ )*)("(?:[^"\\]|\\.)*")(.*)$"#,
+            r#"^\s*- (?:\[(\d+)\] )?(?:AXButton|AXMenuButton|AXPopUpButton|AXMenuItem) ((?:[A-Za-z0-9_=]+ )*)("(?:[^"\\]|\\.)*")(.*)$"#,
         )
         .unwrap()
     });
@@ -42,9 +42,7 @@ pub fn parse(view: &Value) -> Vec<Button> {
     if w <= 0.
         || h <= 0.
         || !tree.starts_with("AX scope=window ")
-        || tree
-            .lines()
-            .any(|s| s.contains("truncated") || s.contains("unavailable branch"))
+        || tree.lines().any(|s| s.contains("unavailable branch"))
     {
         return vec![];
     }
@@ -67,13 +65,13 @@ pub fn parse(view: &Value) -> Vec<Button> {
         let Some(id) = row.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) else {
             continue;
         };
-        if row[2].contains("disabled") || row[2].contains("subrole=") {
+        if row[2].contains("disabled") {
             continue;
         }
         let Some((attrs, bounds)) = row[4].rsplit_once(" bounds=") else {
             continue;
         };
-        if !attrs.contains(" actions=[\"AXPress\"") {
+        if !attrs.contains("\"AXPress\"") && !attrs.contains("\"AXShowMenu\"") {
             continue;
         }
         let Ok([left, top, width, height]) = serde_json::from_str::<[f64; 4]>(bounds) else {
@@ -110,6 +108,7 @@ mod tests {
     #[test]
     fn named_button_is_unique_and_window_scoped() {
         let row = r#"  - [17] AXButton selected=false "确定" actions=["AXPress"] bounds=[-50.0,40,100,30]"#;
+        let menu_item = r#"  - [23] AXMenuItem "高性能平台" actions=["AXPress"] bounds=[-40.0,80,120,24]"#;
         let read = |body: &str| {
             parse(&json!({"frame":{"x":-100,"y":10,"width":500,"height":300},
             "tree":format!("AX scope=window offsets=UTF-16 bounds=global-points\n{body}")}))
@@ -118,14 +117,16 @@ mod tests {
         assert_eq!(b[0].rect, [100., 100., 200., 100.]);
         assert_eq!(b[0].id, 17);
         assert!(json!(b[0]).get("id").is_none());
+        assert_eq!(read(&format!("{row}\ntruncated")).len(), 1);
+        assert_eq!(read(menu_item)[0].name, "高性能平台");
         assert!(read(&format!("{row}\n{row}")).is_empty());
         assert!(read(&format!("{row}\n  - AXButton disabled \"确定\"")).is_empty());
         for altered in [
-            row.replace("AXPress", "AXShowMenu"),
+            row.replace("AXPress", "AXCancel"),
             row.replace("selected=false", "disabled"),
             row.replace("-50.0", "-110.0"),
             row.replace("[17]", "[invalid]"),
-            format!("{row}\ntruncated"),
+            format!("{row}\nunavailable branch"),
         ] {
             assert!(read(&altered).is_empty());
         }

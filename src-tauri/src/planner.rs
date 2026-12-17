@@ -106,10 +106,13 @@ pub fn reveal_helper(window: WebviewWindow) -> Res<()> {
         if helper.is_dir()
             && Command::new("/usr/bin/open")
                 .arg("-R")
-                .arg(helper)
+                .arg(&helper)
                 .status()
                 .is_ok_and(|s| s.success())
         {
+            let _ = Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                .spawn();
             Ok(())
         } else {
             Err("无法在 Finder 中定位 DSH Computer Use".into())
@@ -126,13 +129,19 @@ fn run(payload: String, image: Value, key: String, stop: &AtomicU64, epoch: u64)
         .map_err(|e| e.to_string())?;
     let mut request: Value = serde_json::from_str(&payload).map_err(|_| "任务数据无效")?;
     let prompt = request["prompt"].take();
+    let global_mode = request["globalMode"].as_bool().unwrap_or(false);
     let button_hint = if cfg!(windows) {
         ""
     } else {
-        r#"For a clearly identified named button prefer {"action":{"kind":"button","name":"exact button label"},"reason":"..."}."#
+        r#"For standard native buttons you may use {"action":{"kind":"button","name":"exact label"},"reason":"..."}, but for browser bookmarks, dropdown menus, web links or toolbar items prefer precise {"action":{"kind":"click","x":...,"y":...},"reason":"..."} based on the screenshot."#
+    };
+    let global_hint = if global_mode {
+        r#" You are in Global Auto Mode (not locked to a single window). You may switch to or launch any regular desktop app with {"action":{"kind":"switch","app":"App Name or bundle ID"},"reason":"..."}. Check availableWindows in the request: if no window is focused yet or the task needs another app, call switch first (prefer the exact name or bundle from availableWindows, or the app name to launch it). Once inside that window, operate normally and switch again if the task spans multiple apps."#
+    } else {
+        ""
     };
     let persona = format!(
-        "{} {button_hint}\nProject preferences, subject to the rules above: {}",
+        "{} {button_hint}{global_hint}\nProject preferences, subject to the rules above: {}",
         PERSONA,
         prompt.as_str().unwrap_or("")
     );

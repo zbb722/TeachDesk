@@ -5,6 +5,7 @@ export type Target = {
   bundle: string
   width: number
   height: number
+  icon?: string
 }
 export type Frame = { data: string; mimeType: string }
 export type ButtonHint = { name: string; rect: [number, number, number, number] }
@@ -14,6 +15,7 @@ export type Step =
   | { kind: 'scroll'; x: number; y: number; delta: number }
   | { kind: 'type'; text: string }
   | { kind: 'key'; key: string }
+  | { kind: 'switch'; app: string }
 export type Skill = {
   id: string
   name: string
@@ -25,6 +27,7 @@ export type Skill = {
 export type Project = {
   id: string
   name: string
+  standalone?: boolean
   allowed: string
   prompt: string
   knowledge: string
@@ -66,6 +69,7 @@ export function validate(steps: unknown, template = false): Step[] {
         Object.keys(s).every((k) => k === 'kind' || fields.includes(k))
       const point = [s.x, s.y].every((n) => Number.isInteger(n) && n >= 0 && n <= 999)
       if (s.kind === 'button' && only('name')) return { kind: 'button', name: checkText(s.name) }
+      if (s.kind === 'switch' && only('app')) return { kind: 'switch', app: checkText(s.app) }
       if (s.kind === 'click' && point && only('x', 'y')) return { kind: 'click', x: s.x, y: s.y }
       if (
         s.kind === 'scroll' &&
@@ -111,6 +115,8 @@ export function describe(step: Step, redact = false) {
       return '按键 ' + step.key
     case 'button':
       return redact ? '按名称点击按钮' : '点击按钮「' + step.name + '」'
+    case 'switch':
+      return '切换应用「' + step.app + '」'
     case 'click':
       return '点击 (' + step.x + ', ' + step.y + ')'
     case 'scroll':
@@ -169,7 +175,14 @@ export function decision(input: unknown): Decision {
     return { action: validate([v.action])[0], reason: checkText(v.reason, 500) }
   throw Error('需要模型返回唯一动作或明确的结束状态')
 }
-export function context(p: Project, task: string, target: Target, completed: Step[], skill?: Skill) {
+export function context(
+  p: Project,
+  task: string,
+  target: Target | undefined,
+  completed: Step[],
+  skill?: Skill,
+  opts?: { globalMode?: boolean; windows?: Target[] },
+) {
   const words = task.toLowerCase().match(/[a-z0-9_]+|[\u4e00-\u9fff]/g) ?? []
   const knowledge = p.knowledge
     .split('\n')
@@ -178,14 +191,25 @@ export function context(p: Project, task: string, target: Target, completed: Ste
     .sort((a, b) => b.score - a.score)
     .slice(0, 5)
     .map((s) => s.line.slice(0, 400))
-  if (skill && (!skill.approved || skill.bundle !== target.bundle))
+  if (skill && (!skill.approved || !target || skill.bundle !== target.bundle))
     throw Error('技能未审核或与目标应用不符')
   return {
     task,
-    application: target.name,
+    application: target ? target.name : '未绑定窗口（全局自动模式）',
     prompt: p.prompt,
     knowledge,
     completed,
+    ...(opts?.globalMode
+      ? {
+          globalMode: true,
+          availableWindows: (opts.windows ?? []).map((w) => ({
+            name: w.name,
+            bundle: w.bundle,
+            width: w.width,
+            height: w.height,
+          })),
+        }
+      : {}),
     demonstration: skill
       ? { name: skill.name, note: skill.note, steps: skill.versions.at(-1) }
       : undefined,

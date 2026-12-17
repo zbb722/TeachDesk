@@ -93,11 +93,12 @@ type Props = {
   draft?: Skill
   setDraft: (s?: Skill) => void
   save: (s: Skill) => void
+  remove: (id: string) => void
   run: (skill: Skill, steps: Step[]) => void
   notify: (s: string) => void
   teach: () => void
 }
-export function Studio({ bundle, skills, draft, setDraft, save, run, notify, teach }: Props) {
+export function Studio({ bundle, skills, draft, setDraft, save, remove, run, notify, teach }: Props) {
   const [open, setOpen] = useState<Skill>()
   const [values, setValues] = useState<Record<string, string>>({})
   function execute(s: Skill) {
@@ -119,10 +120,14 @@ export function Studio({ bundle, skills, draft, setDraft, save, run, notify, tea
     <>
       {bundle && (
         <div className="row end">
+          <button onClick={teach}>
+            <MousePointer2 />
+            录制示范
+          </button>
           <button
             className="primary"
             disabled={!bundle}
-            title={appLabel(bundle) || '请先在运行页授权应用'}
+            title={appLabel(bundle) || '请先选择并授权应用'}
             onClick={() => setDraft(newSkill('新技能', [{ kind: 'click', x: 500, y: 500 }], bundle))}
           >
             <Plus />
@@ -134,8 +139,7 @@ export function Studio({ bundle, skills, draft, setDraft, save, run, notify, tea
         <section className="empty">
           <BookOpen />
           <h3>暂无技能</h3>
-
-          <button onClick={teach}>
+          <button className="primary" onClick={teach}>
             <MousePointer2 />
             开始示范
           </button>
@@ -146,11 +150,11 @@ export function Studio({ bundle, skills, draft, setDraft, save, run, notify, tea
           <div className="row split">
             <div className="row">
               <h3 title={appLabel(s.bundle)}>{s.name}</h3>
-
               {!s.approved && <span className="state">待审核</span>}
             </div>
             <div className="row">
               <button
+                className="flat icon"
                 title="导出 SKILL.md"
                 onClick={() => exportCopy('skill', markdown(s)).catch((e) => notify(String(e)))}
               >
@@ -166,6 +170,14 @@ export function Studio({ bundle, skills, draft, setDraft, save, run, notify, tea
                   {open === s ? '预览步骤' : '运行'}
                 </button>
               )}
+              <button
+                className="danger-ghost"
+                title="删除技能"
+                aria-label="删除技能"
+                onClick={() => remove(s.id)}
+              >
+                <Trash2 />
+              </button>
             </div>
           </div>
           {s.note && <p>{s.note}</p>}
@@ -234,7 +246,7 @@ function Editor({
   return (
     <div className="stack">
       <div className="row split">
-        <button onClick={close}>返回技能列表</button>
+        <button onClick={close}>返回</button>
         <div className="row">
           {draft.versions.length > 1 && (
             <select
@@ -274,13 +286,19 @@ function Editor({
           <div className="row split">
             <h3>步骤 {i + 1}</h3>
             <div className="row">
-              <button title="上移" disabled={!i} onClick={() => move(i, -1)}>
+              <button className="flat icon" title="上移" disabled={!i} onClick={() => move(i, -1)}>
                 <ChevronUp />
               </button>
-              <button title="下移" disabled={i === steps.length - 1} onClick={() => move(i, 1)}>
+              <button
+                className="flat icon"
+                title="下移"
+                disabled={i === steps.length - 1}
+                onClick={() => move(i, 1)}
+              >
                 <ChevronDown />
               </button>
               <button
+                className="danger-ghost"
                 title="移除步骤"
                 disabled={steps.length === 1}
                 onClick={() => setSteps(steps.filter((_, j) => i !== j))}
