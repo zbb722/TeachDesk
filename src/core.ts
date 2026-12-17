@@ -191,7 +191,7 @@ export function context(
     .sort((a, b) => b.score - a.score)
     .slice(0, 5)
     .map((s) => s.line.slice(0, 400))
-  if (skill && (!skill.approved || !target || skill.bundle !== target.bundle))
+  if (skill && (!skill.approved || (skill.bundle !== '*' && (!target || skill.bundle !== target.bundle))))
     throw Error('技能未审核或与目标应用不符')
   return {
     task,

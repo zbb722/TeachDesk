@@ -206,6 +206,8 @@ pub(super) fn foreground(t: &Target) -> bool {
 struct Recorder {
     hook: usize,
     selected: Option<Target>,
+    global: bool,
+    last_pid: i32,
     last_scroll: Option<u32>,
     steps: Vec<Action>,
 }
@@ -214,14 +216,23 @@ static RECORDER: std::sync::LazyLock<Mutex<Recorder>> = std::sync::LazyLock::new
 // Installed from the synchronous UI command on the WebView message loop.
 // Ignore injected events, overlays and clicks in other windows of the same app.
 unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> {
-    let t = r.selected.as_ref()?;
-    if e.flags & LLMHF_INJECTED != 0
-        || !foreground(t)
-        || GetAncestor(WindowFromPoint(e.pt), GA_ROOT) != handle(t)
-    {
+    if e.flags & LLMHF_INJECTED != 0 {
         return None;
     }
-    let rect = frame(handle(t))?;
+    let t = if r.global {
+        let hwnd = GetForegroundWindow();
+        if GetAncestor(WindowFromPoint(e.pt), GA_ROOT) != hwnd {
+            return None;
+        }
+        target(hwnd)?
+    } else {
+        let sel = r.selected.as_ref()?.clone();
+        if !foreground(&sel) || GetAncestor(WindowFromPoint(e.pt), GA_ROOT) != handle(&sel) {
+            return None;
+        }
+        sel
+    };
+    let rect = frame(handle(&t))?;
     let (x, y) = (e.pt.x - rect.left, e.pt.y - rect.top);
     if rect.right - rect.left != t.width as i32
         || rect.bottom - rect.top != t.height as i32
@@ -253,6 +264,12 @@ unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> 
     } else {
         Action::Click { x, y }
     };
+    if r.global && r.last_pid != t.pid && r.steps.len() < 19 {
+        r.last_pid = t.pid;
+        r.steps.push(Action::Switch {
+            app: t.name.clone(),
+        });
+    }
     r.steps.push(step);
     if r.steps.len() >= 20 {
         r.detach()
@@ -270,6 +287,8 @@ unsafe extern "system" fn mouse(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT
 impl Recorder {
     fn detach(&mut self) {
         self.selected = None;
+        self.global = false;
+        self.last_pid = 0;
         if self.hook != 0 {
             unsafe {
                 UnhookWindowsHookEx(self.hook as HHOOK);
@@ -278,7 +297,7 @@ impl Recorder {
         }
     }
 }
-pub(super) fn start(t: &Target) -> bool {
+pub(super) fn start(t: Option<&Target>) -> bool {
     let mut r = RECORDER.lock().unwrap();
     r.detach();
     let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0) };
@@ -287,7 +306,8 @@ pub(super) fn start(t: &Target) -> bool {
     }
     *r = Recorder {
         hook: hook as usize,
-        selected: Some(t.clone()),
+        selected: t.cloned(),
+        global: t.is_none(),
         ..Recorder::default()
     };
     true

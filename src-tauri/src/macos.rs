@@ -24,8 +24,13 @@ pub(super) fn visible() -> Res<Vec<Target>> {
     serde_json::from_value(decode(unsafe { td_windows() })?).map_err(|e| e.to_string())
 }
 
-pub(super) fn start(t: &Target) -> bool {
-    unsafe { td_start(t.pid, t.id) }
+pub(super) fn start(t: Option<&Target>) -> bool {
+    unsafe {
+        match t {
+            Some(t) => td_start(t.pid, t.id),
+            None => td_start(0, 0),
+        }
+    }
 }
 pub(super) fn stop() {
     unsafe { td_end() }

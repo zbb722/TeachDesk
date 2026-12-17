@@ -88,18 +88,50 @@ export async function activate(project: string, target: Target) {
   await writes
   return invoke<void>('activate', { project, target })
 }
-export async function record(project: string, target: Target, op: string) {
+export async function record(project: string, target: Target | undefined, op: string) {
   if (op === 'start') await writes
-  return invoke<Step[]>('record', { project, target, op })
+  return invoke<Step[]>('record', { project, target: target ?? null, op })
+}
+function parseModelJson(raw: string) {
+  const trimmed = raw.trim()
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  const candidate = (fenced ? fenced[1] : trimmed).trim()
+  try {
+    return JSON.parse(candidate)
+  } catch {
+    let depth = 0
+    let start = -1
+    let inStr = false
+    let esc = false
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i]
+      if (inStr) {
+        if (esc) esc = false
+        else if (ch === '\\') esc = true
+        else if (ch === '"') inStr = false
+        continue
+      }
+      if (ch === '"') inStr = true
+      else if (ch === '{') {
+        if (depth === 0) start = i
+        depth++
+      } else if (ch === '}' && depth > 0) {
+        depth--
+        if (depth === 0 && start >= 0) {
+          try {
+            return JSON.parse(trimmed.slice(start, i + 1))
+          } catch {
+            start = -1
+          }
+        }
+      }
+    }
+    throw Error('模型未返回有效 JSON：' + trimmed.slice(0, 120))
+  }
 }
 export async function plan(input: unknown, image: Frame) {
   const result = await invoke<string>('plan', { payload: JSON.stringify(input), image })
-  return JSON.parse(
-    result
-      .trim()
-      .replace(/^```(?:json)?/, '')
-      .replace(/```$/, ''),
-  )
+  return parseModelJson(result)
 }
 export function on<T>(name: string, fn: (data: T) => void) {
   if (!native) return

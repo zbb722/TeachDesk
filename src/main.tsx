@@ -230,7 +230,10 @@ function App({ status }: { status: Status }) {
   const userProjects = ws.projects.filter((s) => !s.standalone)
   const inProject = !p.standalone
   const allowed = !!target && p.allowed === target.bundle
-  const availableSkills = p.skills.filter((s) => s.approved && s.bundle === target?.bundle)
+  const canRecord = globalMode || allowed
+  const availableSkills = p.skills.filter(
+    (s) => s.approved && (s.bundle === '*' || s.bundle === target?.bundle),
+  )
   const selectedSkill = availableSkills.find((s) => s.id === skillRef)
   const locked = !!job || busy || recording
   const frozen = locked || !!draft || !!demo.length
@@ -645,7 +648,7 @@ function App({ status }: { status: Status }) {
   }
 
   function queue(title: string, steps: Step[]) {
-    if (!connected || !target) throw Error('请先在左上角连接目标窗口')
+    if (!connected || (!globalMode && !target)) throw Error('请先在左上角连接目标窗口或开启全局模式')
     const safe = validate(steps)
     setPage(0)
     setDrawer(false)
@@ -688,36 +691,37 @@ function App({ status }: { status: Status }) {
   }
 
   function toggleRecord() {
-    if (!target) {
+    if (!globalMode && !target) {
       setWinPop(true)
       notify('请先在左上角选择并授权目标窗口')
       return
     }
+    const recTarget = globalMode ? undefined : target
     void work(recording ? '结束示范' : '开始示范', async (id) => {
       if (!recording) {
-        const buttons = await scanButtons()
+        const buttons = globalMode ? [] : await scanButtons()
         if (seq.current !== id) return
         snapshot.current = { after: 0, buttons }
         setHints({})
         setAdding(false)
       }
-      const events = await api.record(p.id, target, recording ? 'stop' : 'start')
+      const events = await api.record(p.id, recTarget, recording ? 'stop' : 'start')
       if (seq.current !== id) return
       receiveEvents(events)
-      if (recording && !events.length) notify('没有录到目标窗口操作，可手动补充步骤')
+      if (recording && !events.length) notify('没有录到操作，可手动补充步骤')
       if (recording) snapshot.current = { after: 0, buttons: [] }
       setRecording(!recording)
     })
   }
 
   useEffect(() => {
-    if (!recording || !target || busy) return
+    if (!recording || (!globalMode && !target) || busy) return
     let live = true
     const token = seq.current
     let timer = 0
     async function poll() {
       try {
-        const rows = await api.record(p.id, target!, 'poll')
+        const rows = await api.record(p.id, globalMode ? undefined : target!, 'poll')
         if (!live || token !== seq.current) return
         const changed = receiveEvents(rows)
         if (rows.length >= 20) {
@@ -726,7 +730,7 @@ function App({ status }: { status: Status }) {
           notify('已记录 20 步，自动停止')
           return
         }
-        if (changed && connected) {
+        if (changed && connected && !globalMode) {
           const buttons = await scanButtons()
           if (!live || token !== seq.current) return
           snapshot.current = { after: rows.length, buttons }
@@ -744,15 +748,17 @@ function App({ status }: { status: Status }) {
       live = false
       clearTimeout(timer)
     }
-  }, [recording, busy, target, p.id, connected])
+  }, [recording, busy, target, globalMode, p.id, connected])
 
   function finish() {
-    if (!target || !allowed) return
+    if (!canRecord) return
     try {
       const chosen = demo.map((s, i) =>
         s.kind === 'click' && hints[i]?.use ? { kind: 'button', name: hints[i].name } : s,
       )
-      const skill = newSkill(target.name + ' 操作示范', validate(chosen, true), target.bundle, note)
+      const title = globalMode ? '全局操作示范' : target!.name + ' 操作示范'
+      const bundle = globalMode ? '*' : target!.bundle
+      const skill = newSkill(title, validate(chosen, true), bundle, note)
       patch({ skills: [skill, ...p.skills] }, '示范教学', '已生成 ' + demo.length + ' 步草稿')
       setDraft(skill)
       clearDemo()
@@ -1216,7 +1222,7 @@ function App({ status }: { status: Status }) {
             <div className="page-head">
               <h1>示范教学</h1>
               <div className="row">
-                {allowed && !recording && demo.length < 20 && (
+                {canRecord && !recording && demo.length < 20 && (
                   <button className="flat" disabled={busy} onClick={() => setAdding(!adding)}>
                     {adding ? '收起' : '手动添加'}
                   </button>
@@ -1237,16 +1243,18 @@ function App({ status }: { status: Status }) {
             <section className="box stack">
               <h3>
                 {recording
-                  ? `正在记录 · ${target?.name} · ${demo.length}/20`
+                  ? `正在记录 · ${globalMode ? '全局自动模式' : target?.name} · ${demo.length}/20`
                   : demo.length
                     ? `已记录 ${demo.length} 步`
-                    : '点击上方「开始录制」并在目标窗口中演示操作'}
+                    : globalMode
+                      ? '点击上方「开始录制」，直接切到任意应用演示操作'
+                      : '点击上方「开始录制」并在目标窗口中演示操作'}
               </h3>
               {!recording && adding && (
                 <div className="row">
                   <StepFields s={stroke} change={setStroke} />
                   <button
-                    disabled={busy || !allowed || demo.length >= 20}
+                    disabled={busy || !canRecord || demo.length >= 20}
                     onClick={() => {
                       try {
                         setDemo(validate([...demo, stroke], true))
@@ -1317,8 +1325,23 @@ function App({ status }: { status: Status }) {
               {...{ draft, setDraft, notify }}
               skills={p.skills}
               teach={() => changePage(1)}
-              bundle={p.allowed}
+              bundle={globalMode ? '*' : p.allowed}
               run={(s, steps) => {
+                if (s.bundle === '*') {
+                  if (!globalMode) throw Error('全局技能请在左上角切换到「自动模式」后运行')
+                  if (!connected) {
+                    void work('连接 DSH', async (token) => {
+                      await api.desktop('connect_global', p.id)
+                      if (seq.current !== token) return
+                      setTarget(undefined)
+                      setConnected(true)
+                      queue(s.name, steps)
+                    })
+                    return
+                  }
+                  queue(s.name, steps)
+                  return
+                }
                 if (s.bundle !== target?.bundle) throw Error('请先在左上角连接 ' + api.appLabel(s.bundle))
                 queue(s.name, steps)
               }}

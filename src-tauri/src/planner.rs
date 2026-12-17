@@ -267,17 +267,25 @@ impl PlannerSession {
                     Ok(answer)
                 };
             } else if frame["method"] == "session.event" {
+                if let Some(sid) = frame["params"]["sessionId"].as_str() {
+                    if sid != session_id {
+                        continue;
+                    }
+                }
                 let event = &frame["params"]["event"];
                 if event["type"] == "turn/end" {
                     completed = event["data"]["reason"]["kind"] == "completed";
                 }
                 if event["type"] == "assistant/message" {
                     if let Some(parts) = event["data"]["message"]["content"].as_array() {
-                        answer = parts
+                        let text: String = parts
                             .iter()
                             .filter(|b| b["type"] == "text")
                             .filter_map(|b| b["text"].as_str())
                             .collect();
+                        if !text.trim().is_empty() {
+                            answer = text;
+                        }
                     }
                 }
             }

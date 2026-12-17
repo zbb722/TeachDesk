@@ -68,7 +68,7 @@ pub fn record(
     window: WebviewWindow,
     state: State<Store>,
     project: String,
-    target: Target,
+    target: Option<Target>,
     op: String,
 ) -> Res<Value> {
     main_only(&window)?;
@@ -77,14 +77,18 @@ pub fn record(
         return platform::events();
     }
     if op == "start" {
-        verify(&target, &project, &state)?;
-        if !platform::start(&target) {
+        if let Some(t) = target.as_ref() {
+            verify(t, &project, &state)?;
+        }
+        if !platform::start(target.as_ref()) {
             return Err("无法监听鼠标事件".into());
         }
     } else if op == "poll" {
-        if let Err(reason) = verify(&target, &project, &state) {
-            stop_recording();
-            return Err(reason);
+        if let Some(t) = target.as_ref() {
+            if let Err(reason) = verify(t, &project, &state) {
+                stop_recording();
+                return Err(reason);
+            }
         }
     } else {
         return Err("未知录制操作".into());

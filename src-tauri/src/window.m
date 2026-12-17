@@ -93,6 +93,7 @@ char *td_windows(void) {
 static id monitor;
 static NSMutableArray *recorded;
 static NSTimeInterval lastScroll;
+static pid_t lastPid;
 void td_end(void){
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ td_end(); }); return; }
     if (monitor) [NSEvent removeMonitor:monitor];
@@ -101,27 +102,42 @@ void td_end(void){
 char *td_events(void){ return encoded(recorded?:@[]); }
 
 // Only mouse-down and vertical wheel events. Never subscribe to keyboard or clipboard data.
+// When pid == 0 && wid == 0, record globally across any eligible foreground app (inserting switch steps).
 bool td_start(int pid,unsigned wid) {
     td_end();
     recorded=[NSMutableArray new];
     lastScroll=-1;
-    NSRunningApplication *owner=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if(!eligible(owner)) return false;
+    lastPid=0;
+    bool global = (pid == 0 && wid == 0);
+    NSRunningApplication *owner = global ? nil : [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if(!global && !eligible(owner)) return false;
     monitor=[NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskScrollWheel
         handler:^(NSEvent *e) {
-        if (recorded.count>=20 || owner.terminated) {td_end(); return;}
-        if ([NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier!=pid || !e.CGEvent) return;
+        if (recorded.count>=20 || (!global && owner.terminated)) {td_end(); return;}
+        NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+        if (!front || !e.CGEvent) return;
+        if (global) {
+            if (!eligible(front)) return;
+        } else if (front.processIdentifier != pid) {
+            return;
+        }
         bool scroll=e.type==NSEventTypeScrollWheel;
         if(scroll && (!e.scrollingDeltaY || (lastScroll>=0 && e.timestamp-lastScroll<0.35)))return;
         CGPoint pt=CGEventGetLocation(e.CGEvent);
+        pid_t wantPid = global ? front.processIdentifier : pid;
         for(NSDictionary *w in windows()){
             CGRect r;
             if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds],&r)
                 || !CGRectContainsPoint(r,pt) || [w[(id)kCGWindowAlpha] doubleValue]==0) continue;
-            if([w[(id)kCGWindowNumber] unsignedIntValue]!=wid || [w[(id)kCGWindowOwnerPID] intValue]!=pid) return;
+            if ([w[(id)kCGWindowOwnerPID] intValue] != wantPid) return;
+            if (!global && [w[(id)kCGWindowNumber] unsignedIntValue] != wid) return;
             if(!bounds(w,&r))return;
-            long x=MIN(999, (long)(1000*(pt.x-r.origin.x)/r.size.width));
-            long y=MIN(999, (long)(1000*(pt.y-r.origin.y)/r.size.height));
+            long x=MIN(999, MAX(0, (long)(1000*(pt.x-r.origin.x)/r.size.width)));
+            long y=MIN(999, MAX(0, (long)(1000*(pt.y-r.origin.y)/r.size.height)));
+            if (global && lastPid != wantPid && recorded.count < 19) {
+                lastPid = wantPid;
+                [recorded addObject:@{@"kind":@"switch",@"app":front.localizedName?:front.bundleIdentifier}];
+            }
             if(scroll){
                 lastScroll=e.timestamp;
                 [recorded addObject:@{@"kind":@"scroll",@"x":@(x),@"y":@(y),@"delta":@(e.scrollingDeltaY>0?3:-3)}];
