@@ -24,6 +24,21 @@ export type Skill = {
   versions: Step[][]
   approved: boolean
 }
+export type Turn = {
+  id: string
+  at: number
+  task: string
+  app?: string
+  steps: Step[]
+  status: 'done' | 'blocked' | 'stopped' | 'error'
+  summary: string
+}
+export type Thread = {
+  id: string
+  title: string
+  updatedAt: number
+  turns: Turn[]
+}
 export type Project = {
   id: string
   name: string
@@ -33,6 +48,7 @@ export type Project = {
   knowledge: string
   skills: Skill[]
   history: { at: number; task: string; detail: string }[]
+  threads?: Thread[]
 }
 export type Workspace = { current: string; projects: Project[] }
 export const keys = ['tab', 'return', 'escape', 'space', 'up', 'down', 'left', 'right']
@@ -181,7 +197,7 @@ export function context(
   target: Target | undefined,
   completed: Step[],
   skill?: Skill,
-  opts?: { globalMode?: boolean; windows?: Target[] },
+  opts?: { globalMode?: boolean; windows?: Target[]; priorTurns?: { task: string; summary: string }[] },
 ) {
   const words = task.toLowerCase().match(/[a-z0-9_]+|[\u4e00-\u9fff]/g) ?? []
   const knowledge = p.knowledge
@@ -199,6 +215,7 @@ export function context(
     prompt: p.prompt,
     knowledge,
     completed,
+    ...(opts?.priorTurns?.length ? { conversationHistory: opts.priorTurns } : {}),
     ...(opts?.globalMode
       ? {
           globalMode: true,

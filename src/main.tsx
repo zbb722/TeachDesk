@@ -34,8 +34,11 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  MessageSquare,
+  AlertCircle,
 } from 'lucide-react'
 import {
+  uid,
   project,
   describe,
   context,
@@ -52,6 +55,8 @@ import {
   type Workspace,
   type Skill,
   type Step,
+  type Thread,
+  type Turn,
 } from './core'
 import { Studio, StepFields, newSkill } from './Studio'
 import * as api from './bridge'
@@ -225,6 +230,14 @@ function App({ status }: { status: Status }) {
   const [activeRun, setActiveRun] = useState(false)
   const [miniDismissed, setMiniDismissed] = useState(false)
   const [elapsed, setElapsed] = useState(0)
+  const [threadId, setThreadId] = useState<string>()
+  const threadIdRef = useRef<string | undefined>(undefined)
+  const selectThread = (id?: string) => {
+    threadIdRef.current = id
+    setThreadId(id)
+  }
+  const runMeta = useRef<{ task: string; steps: Step[]; active: boolean }>({ task: '', steps: [], active: false })
+  const chatEnd = useRef<HTMLDivElement>(null)
   const seq = useRef(0)
   const timeout = useRef<number>(0)
   const winWrap = useRef<HTMLDivElement>(null)
@@ -232,6 +245,8 @@ function App({ status }: { status: Status }) {
   const projectInput = useRef<HTMLInputElement>(null)
 
   const p = ws.projects.find((s) => s.id === ws.current)!
+  const threads = p.threads ?? []
+  const activeThread = threads.find((t) => t.id === threadId)
   const globalSpace = ws.projects.find((s) => s.standalone) || ws.projects[0]
   const userProjects = ws.projects.filter((s) => !s.standalone)
   const inProject = !p.standalone
@@ -286,6 +301,12 @@ function App({ status }: { status: Status }) {
     timeout.current = window.setTimeout(() => setMessage(''), 4500)
   }
 
+  useEffect(() => {
+    if (activeThread && page === 0) {
+      chatEnd.current?.scrollIntoView({ behavior: 'smooth' })
+    }
+  }, [activeThread?.id, activeThread?.turns.length, job, busy, page])
+
   function patch(update: Partial<Project>, title?: string, detail = '') {
     setWs((w) => ({
       ...w,
@@ -301,6 +322,52 @@ function App({ status }: { status: Status }) {
             },
       ),
     }))
+  }
+
+  function recordTurn(taskText: string, steps: Step[], status: Turn['status'], summary: string) {
+    const cleanTask = taskText.trim() || '桌面任务'
+    const turn: Turn = {
+      id: uid(),
+      at: Date.now(),
+      task: cleanTask,
+      app: targetRef.current?.name || (globalMode ? '自动模式' : undefined),
+      steps,
+      status,
+      summary,
+    }
+    const currentId = threadIdRef.current || uid()
+    if (!threadIdRef.current) selectThread(currentId)
+    setWs((w) => ({
+      ...w,
+      projects: w.projects.map((q) => {
+        if (q.id !== p.id) return q
+        const list = q.threads ?? []
+        const existing = list.find((t) => t.id === currentId)
+        const updated: Thread = existing
+          ? { ...existing, updatedAt: turn.at, turns: [...existing.turns, turn].slice(-30) }
+          : {
+              id: currentId,
+              title: cleanTask.slice(0, 42),
+              updatedAt: turn.at,
+              turns: [turn],
+            }
+        return {
+          ...q,
+          threads: [updated, ...list.filter((t) => t.id !== currentId)].slice(0, 50),
+        }
+      }),
+    }))
+  }
+
+  function removeThread(id: string) {
+    if (threadIdRef.current === id) selectThread(undefined)
+    setWs((w) => ({
+      ...w,
+      projects: w.projects.map((q) =>
+        q.id !== p.id ? q : { ...q, threads: (q.threads ?? []).filter((t) => t.id !== id) },
+      ),
+    }))
+    notify('已删除对话')
   }
 
   useEffect(() => {
@@ -379,6 +446,10 @@ function App({ status }: { status: Status }) {
     setActiveRun(false)
     setMiniDismissed(false)
     seq.current++
+    if (runMeta.current.active) {
+      recordTurn(runMeta.current.task, job?.history ?? runMeta.current.steps, 'stopped', '已手动停止')
+      runMeta.current = { task: '', steps: [], active: false }
+    }
     if (recording) {
       setRecording(false)
       snapshot.current = { after: 0, buttons: [] }
@@ -420,6 +491,7 @@ function App({ status }: { status: Status }) {
     seq.current++
     disconnect()
     clearDemo()
+    selectThread(undefined)
     setTarget(undefined)
     setWs({ current: id, projects: added ? [...ws.projects, added] : ws.projects })
     setTask('')
@@ -467,6 +539,10 @@ function App({ status }: { status: Status }) {
     } catch (e) {
       if (token === seq.current) {
         const text = msg(e)
+        if (runMeta.current.active) {
+          recordTurn(runMeta.current.task, runMeta.current.steps, 'error', text)
+          runMeta.current = { task: '', steps: [], active: false }
+        }
         setRecording(false)
         setJob(undefined)
         notify(text)
@@ -572,6 +648,7 @@ function App({ status }: { status: Status }) {
     if (token !== seq.current) return
     const shot = await observe(token)
     const history = [...currentJob.history, step]
+    runMeta.current.steps = history
     if (currentJob.ai) {
       await think(token, currentJob.title, history, shot, continuous)
       return
@@ -581,9 +658,12 @@ function App({ status }: { status: Status }) {
       setJob(nextJob)
       if (continuous) await dispatchStep(token, nextJob, true)
     } else {
+      const summary = '已派发 ' + history.length + ' 步，请核对结果'
+      recordTurn(currentJob.title, history, 'done', summary)
+      runMeta.current = { task: '', steps: [], active: false }
       setJob(undefined)
       setTask('')
-      setDone('已派发 ' + history.length + ' 步，请核对结果')
+      setDone(summary)
     }
   }
 
@@ -595,7 +675,11 @@ function App({ status }: { status: Status }) {
     continuous = false,
   ): Promise<void> {
     if (history.length >= 12) {
-      setDone('已达到 12 步上限，请检查目标窗口后继续。')
+      const summary = '已达到 12 步上限，请检查目标窗口后继续。'
+      recordTurn(title, history, 'stopped', summary)
+      runMeta.current = { task: '', steps: [], active: false }
+      setDone(summary)
+      setTask('')
       setJob(undefined)
       return
     }
@@ -603,10 +687,14 @@ function App({ status }: { status: Status }) {
     const needWins = globalMode && (!history.length || !targetRef.current || history[history.length - 1]?.kind === 'switch')
     const liveWins = needWins ? await api.windows().catch(() => choices) : globalMode ? choices : undefined
     if (needWins && liveWins) setChoices(liveWins)
+    const priorTurns = (threads.find((t) => t.id === threadIdRef.current)?.turns ?? [])
+      .slice(-4)
+      .map((t) => ({ task: t.task, summary: t.summary }))
     const raw = await api.plan(
       context(p, title, targetRef.current, history, selectedSkill, {
         globalMode,
         windows: liveWins,
+        priorTurns,
       }),
       shot,
     )
@@ -627,14 +715,18 @@ function App({ status }: { status: Status }) {
       }
     } else {
       const info = 'done' in response ? response.done : '已停止 · ' + response.blocked
+      recordTurn(title, history, 'done' in response ? 'done' : 'blocked', info)
+      runMeta.current = { task: '', steps: [], active: false }
       setDone(info)
+      setTask('')
       patch({}, 'DeepSeek Flash', 'done' in response ? '模型报告已完成，待人工核对' : '模型主动停止')
       setJob(undefined)
     }
   }
 
   function start() {
-    if (!task.trim() || locked) return
+    const text = task.trim()
+    if (!text || locked) return
     if (!globalMode && (!connected || !target)) {
       setWinPop(true)
       notify('请先在左上角选择并连接目标窗口')
@@ -649,6 +741,7 @@ function App({ status }: { status: Status }) {
         notify('请先在设置中开启「允许读屏」')
         return
       }
+      runMeta.current = { task: text, steps: [], active: true }
       setActiveRun(true)
       setMiniDismissed(false)
       void work(connected ? '分析任务' : '连接 DSH', async (token) => {
@@ -659,7 +752,7 @@ function App({ status }: { status: Status }) {
           setConnected(true)
           patch({}, '已开启全局模式', '按需切换常规桌面应用')
         }
-        await think(token, task, [], await observe(token, targetRef.current, globalMode), autoRun)
+        await think(token, text, [], await observe(token, targetRef.current, globalMode), autoRun)
       })
     } else {
       if (globalMode && !target) {
@@ -667,7 +760,7 @@ function App({ status }: { status: Status }) {
         return
       }
       try {
-        queue('本地指令', [localTask(task)])
+        queue(text, [localTask(text)])
       } catch (e) {
         notify(msg(e))
       }
@@ -677,6 +770,7 @@ function App({ status }: { status: Status }) {
   function queue(title: string, steps: Step[]) {
     if (!connected || (!globalMode && !target)) throw Error('请先在左上角连接目标窗口或开启全局模式')
     const safe = validate(steps)
+    runMeta.current = { task: title, steps: [], active: true }
     setMiniDismissed(false)
     setPage(0)
     setDrawer(false)
@@ -1064,7 +1158,221 @@ function App({ status }: { status: Status }) {
       </header>
 
       <main key={page}>
-        {page === 0 && (
+        {page === 0 && activeThread ? (
+          <div className="chat-layout">
+            <div className="chat-scroll">
+              <div className="chat-inner">
+                {activeThread.turns.map((turn) => (
+                  <div key={turn.id} className="turn">
+                    <div className="turn-user">{turn.task}</div>
+                    <div className="turn-reply">
+                      <div className={'turn-summary ' + turn.status}>
+                        {turn.status === 'done' ? (
+                          <CheckCircle2 />
+                        ) : turn.status === 'stopped' ? (
+                          <CircleStop />
+                        ) : (
+                          <AlertCircle />
+                        )}
+                        <span>{turn.summary}</span>
+                      </div>
+                      {turn.steps.length > 0 && (
+                        <details className="turn-steps">
+                          <summary>
+                            已执行 {turn.steps.length} 步{turn.app ? ' · ' + turn.app : ''}
+                          </summary>
+                          <div className="turn-steps-list">
+                            {turn.steps.map((s, idx) => (
+                              <div key={idx} className="line">
+                                <b>{idx + 1}</b>
+                                <span>{describe(s)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                    </div>
+                  </div>
+                ))}
+
+                {(job || (busy && activeRun)) && (
+                  <div className="turn">
+                    {runMeta.current.task && <div className="turn-user">{runMeta.current.task}</div>}
+                    {job && (
+                      <section className="step-card">
+                        <div className="row split">
+                          <span className="step-meta">
+                            {job.paused ? '已暂停' : `第 ${job.history.length + 1} 步 · ${target?.name || '全局模式'}`}
+                          </span>
+                        </div>
+                        <strong>{describe(job.steps[0])}</strong>
+                        {job.ai && <p>{job.reason}</p>}
+                        <div className="row end">
+                          <button disabled={busy} onClick={() => setJob({ ...job, paused: !job.paused })}>
+                            {job.paused ? <Play /> : <Pause />}
+                            {job.paused ? '继续' : '暂停'}
+                          </button>
+                          {!autoRun && (
+                            <button
+                              disabled={busy || job.paused}
+                              title="执行本步并连续完成后续步骤，适合菜单类操作"
+                              onClick={() => approve(true)}
+                            >
+                              <Zap />
+                              连续完成
+                            </button>
+                          )}
+                          <button className="primary" disabled={busy || job.paused} onClick={() => approve(false)}>
+                            确认执行
+                          </button>
+                        </div>
+                      </section>
+                    )}
+                    {busy && <div className="status-pill">{waiting}…</div>}
+                  </div>
+                )}
+                <div ref={chatEnd} />
+              </div>
+            </div>
+
+            <div className="chat-dock">
+              <section className="composer-card">
+                <textarea
+                  aria-label="继续输入任务"
+                  disabled={locked}
+                  value={task}
+                  maxLength={1500}
+                  placeholder={cloud ? '继续描述下一步操作…' : '输入本地指令…'}
+                  onChange={(e) => setTask(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      start()
+                    }
+                  }}
+                />
+                <div className="composer-bar">
+                  <div className="plus-wrap" ref={plusWrap}>
+                    <button
+                      type="button"
+                      className="flat icon plus-btn"
+                      title="更多选项"
+                      aria-label="更多选项"
+                      disabled={locked}
+                      onClick={() => setPlusPop((v) => !v)}
+                    >
+                      <Plus />
+                    </button>
+                    {plusPop && (
+                      <div className="popover up">
+                        <button
+                          className="pop-item"
+                          onClick={() => {
+                            setPlusPop(false)
+                            changePage(1)
+                          }}
+                        >
+                          <MousePointer2 />
+                          <span>录制示范</span>
+                        </button>
+                        {cloud && connected && (
+                          <button
+                            className={'pop-item ' + (autoRun ? 'active' : '')}
+                            onClick={() => {
+                              setAutoRun((v) => !v)
+                              setPlusPop(false)
+                            }}
+                          >
+                            <Zap />
+                            <span>{autoRun ? '关闭连续执行' : '开启连续执行'}</span>
+                          </button>
+                        )}
+                        {cloud && connected && availableSkills.length > 0 && (
+                          <>
+                            <div className="pop-sep" />
+                            <div className="popover-head">
+                              <span>引用技能</span>
+                            </div>
+                            {availableSkills.map((s) => (
+                              <button
+                                key={s.id}
+                                className={'pop-item ' + (selectedSkill?.id === s.id ? 'active' : '')}
+                                onClick={() => {
+                                  chooseSkill(selectedSkill?.id === s.id ? '' : s.id)
+                                  setPlusPop(false)
+                                }}
+                              >
+                                <Layers />
+                                <span>{s.name}</span>
+                                {selectedSkill?.id === s.id && <Check />}
+                              </button>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {autoRun && cloud && (
+                    <button
+                      type="button"
+                      className="micro-chip"
+                      onClick={() => setAutoRun(false)}
+                      title="点击关闭连续执行"
+                    >
+                      <Zap />
+                      连续执行
+                      <X />
+                    </button>
+                  )}
+
+                  {selectedSkill && cloud && (
+                    <button
+                      type="button"
+                      className="micro-chip"
+                      onClick={() => chooseSkill('')}
+                      title="移除引用技能"
+                    >
+                      {selectedSkill.name}
+                      <X />
+                    </button>
+                  )}
+
+                  <div className="grow" />
+
+                  <div className="mode-wrap">
+                    <select
+                      aria-label="执行方式"
+                      value={cloud ? 'ai' : 'local'}
+                      disabled={locked}
+                      onChange={(e) => {
+                        setCloud(e.target.value === 'ai')
+                        chooseSkill('')
+                      }}
+                    >
+                      <option value="ai">Flash</option>
+                      <option value="local">本地</option>
+                    </select>
+                    <ChevronDown />
+                  </div>
+
+                  <button
+                    className="send primary"
+                    title="继续执行"
+                    disabled={
+                      locked ||
+                      !task.trim() ||
+                      ((connected || globalMode) && cloud && (!consent || !keyReady))
+                    }
+                    onClick={start}
+                  >
+                    <ArrowUp />
+                  </button>
+                </div>
+              </section>
+            </div>
+          </div>
+        ) : page === 0 ? (
           <div className="home">
             <div className="home-inner">
               <h1 className="hero">{job ? '确认操作' : '想做什么？'}</h1>
@@ -1345,7 +1653,7 @@ function App({ status }: { status: Status }) {
               )}
             </div>
           </div>
-        )}
+        ) : null}
 
         {page === 1 && (
           <div className="page-wrap">
@@ -1719,6 +2027,7 @@ function App({ status }: { status: Status }) {
               className="drawer-nav drawer-new"
               onClick={() => {
                 if (inProject) switchProject(globalSpace.id)
+                selectThread(undefined)
                 setTask('')
                 setDone('')
                 changePage(0)
@@ -1739,6 +2048,39 @@ function App({ status }: { status: Status }) {
               <History />
               <span>历史</span>
             </button>
+
+            {threads.length > 0 && (
+              <>
+                <div className="pop-sep" />
+                <div className="drawer-section-head">
+                  <span>最近</span>
+                </div>
+                {threads.map((t) => (
+                  <div key={t.id} className="drawer-thread-row">
+                    <button
+                      className={'drawer-nav grow ' + (page === 0 && threadId === t.id ? 'active' : '')}
+                      disabled={frozen}
+                      onClick={() => {
+                        selectThread(t.id)
+                        changePage(0)
+                      }}
+                    >
+                      <MessageSquare />
+                      <span>{t.title}</span>
+                    </button>
+                    <button
+                      className="danger-ghost"
+                      title="删除对话"
+                      aria-label="删除对话"
+                      disabled={frozen}
+                      onClick={() => removeThread(t.id)}
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                ))}
+              </>
+            )}
 
             <div className="pop-sep" />
             <div className="drawer-section-head">
