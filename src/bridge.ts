@@ -126,6 +126,14 @@ function parseModelJson(raw: string) {
         }
       }
     }
+    const dsmlAction = trimmed.match(/"kind"\s*:\s*"[^"]+"[^}<]*/)
+    if (dsmlAction) {
+      try {
+        const action = JSON.parse('{' + dsmlAction[0].replace(/,\s*$/, '') + '}')
+        const reasonMatch = trimmed.match(/"reason"\s*:\s*"([^"]+)"/)
+        return { action, reason: reasonMatch?.[1] || '继续执行下一步' }
+      } catch {}
+    }
     throw Error('模型未返回有效 JSON：' + trimmed.slice(0, 120))
   }
 }
