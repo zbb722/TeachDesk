@@ -591,12 +591,21 @@ impl Session {
             const mb = mainWin.bounds;
             const overlaps = (a, b) => a && b && a.x < b.x + b.width + 120 && a.x + a.width + 120 > b.x && a.y < b.y + b.height + 120 && a.y + a.height + 120 > b.y;
             const popups = wins.filter(w => w.windowId !== surface.windowId && w.bounds && w.bounds.width >= 40 && w.bounds.height >= 24 && overlaps(w.bounds, mb) && (!w.title || w.bounds.width * w.bounds.height < mb.width * mb.height * 0.5));
-            activeSurface = popups.length ? await targetApp.getWindow(popups[0].windowId) : surface;"#;
+            activeSurface = surface;
+            if (popups.length) {
+              try { activeSurface = await targetApp.getWindow(popups[0].windowId); } catch { activeSurface = surface; }
+            }"#;
         let obs = if !self.screen {
             let code = format!(
                 r#"{{ {pick_surface}
+                let tree;
+                try {{
+                  tree = await activeSurface.getAccessibilityTree({{details:true, maxElements:240}});
+                }} catch {{
+                  activeSurface = surface;
+                  tree = await surface.getAccessibilityTree({{details:true, maxElements:240}});
+                }}
                 const w = wins.find(x => x.windowId === activeSurface.windowId) || mainWin;
-                const tree = await activeSurface.getAccessibilityTree({{details:true, maxElements:240}});
                 inspect(JSON.stringify({{mimeType:"text/plain",
                   data:"Window bounds: "+JSON.stringify(w.bounds)+"\n"+tree.slice(0,18000)}}));}}"#
             );
@@ -637,7 +646,19 @@ impl Session {
             };
             let code = format!(
                 r#"{{ {pick_surface}
-                inspect(await activeSurface.getScreenshot());
+                let shot;
+                try {{
+                  shot = await activeSurface.getScreenshot();
+                }} catch {{
+                  if (activeSurface.windowId !== surface.windowId) {{
+                    activeSurface = surface;
+                    shot = await surface.getScreenshot();
+                  }} else {{
+                    await new Promise(r => setTimeout(r, 200));
+                    shot = await surface.getScreenshot();
+                  }}
+                }}
+                inspect(shot);
                 {hints_js} }}"#
             );
             self.call(&code, false, state, epoch)
