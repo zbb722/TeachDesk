@@ -1,0 +1,235 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod buttons;
+mod desktop;
+mod planner;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
+use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+type Res<T> = Result<T, String>;
+struct Store {
+    db: Mutex<Connection>,
+    stop: AtomicU64,
+    shortcuts: bool,
+    connection: Mutex<Option<desktop::Session>>,
+    key: Mutex<String>,
+}
+fn main_only(window: &WebviewWindow) -> Res<()> {
+    if window.label() != "main" {
+        return Err("仅限主窗口".into());
+    }
+    Ok(())
+}
+fn read(db: &Connection) -> Res<String> {
+    db.query_row("SELECT doc FROM workspace WHERE id=2", [], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn load(window: WebviewWindow, state: State<Store>) -> Res<Value> {
+    main_only(&window)?;
+    Ok(
+        json!({"doc":read(&state.db.lock().unwrap())?,"shortcuts":state.shortcuts,"dsh":planner::available(),"key":!state.key.lock().unwrap().is_empty()}),
+    )
+}
+#[tauri::command]
+fn save(window: WebviewWindow, state: State<Store>, doc: String) -> Res<()> {
+    main_only(&window)?;
+    if doc.len() > 32 * 1024 * 1024 {
+        return Err("本地项目数据超过 32 MB，请精简项目或修改记录".into());
+    }
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE workspace SET doc=?1 WHERE id=2", [doc])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[tauri::command]
+fn quick_task(window: WebviewWindow, text: String) -> Res<()> {
+    if window.label() != "quick" || text.len() > 8000 {
+        return Err("输入无效".into());
+    }
+    window.hide().map_err(|e| e.to_string())?;
+    let main = window.get_webview_window("main").ok_or("找不到主窗口")?;
+    let _ = main.unminimize();
+    let _ = main.show();
+    let _ = main.set_focus();
+    main.emit("quick-task", text).map_err(|e| e.to_string())
+}
+fn new_copy(path: &Path, ext: &str, body: &str) -> Res<()> {
+    if path.extension().and_then(|x| x.to_str()) != Some(ext) {
+        return Err(format!("请使用 .{ext} 后缀"));
+    }
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|_| "请使用新的文件名，已有文件不会被覆盖")?;
+    f.write_all(body.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| e.to_string())?;
+    if fs::read(path).map_err(|e| e.to_string())? != body.as_bytes() {
+        return Err("文件读回不一致".into());
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn export_copy(window: WebviewWindow, body: String, kind: String) -> Res<bool> {
+    main_only(&window)?;
+    let app = window.app_handle().clone();
+    let epoch = app.state::<Store>().stop.load(Ordering::SeqCst);
+    let (ext, name) = match kind.as_str() {
+        "project" => ("yaml", "TeachDesk.yaml"),
+        "skill" => ("md", "SKILL.md"),
+        _ => return Err("未知文件类型".into()),
+    };
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("另存为新文件 · 不覆盖原件")
+        .add_filter(ext, &[ext])
+        .set_file_name(name)
+        .save_file()
+        .await
+    else {
+        return Ok(false);
+    };
+    if app.state::<Store>().stop.load(Ordering::SeqCst) != epoch {
+        return Ok(false);
+    }
+    new_copy(file.path(), ext, &body)?;
+    Ok(true)
+}
+#[tauri::command]
+fn set_key(window: WebviewWindow, state: State<Store>, value: String) -> Res<bool> {
+    main_only(&window)?;
+    let value = value.trim();
+    if !value.is_empty()
+        && (value.len() < 12 || value.len() > 256 || !value.bytes().all(|c| c.is_ascii_graphic()))
+    {
+        return Err("请检查 API Key 格式".into());
+    }
+    *state.key.lock().unwrap() = value.to_owned();
+    Ok(!value.is_empty())
+}
+#[tauri::command]
+fn cancel(state: State<Store>) {
+    state.stop.fetch_add(1, Ordering::SeqCst);
+    desktop::stop_recording();
+    if let Ok(mut s) = state.connection.try_lock() {
+        s.take();
+    }
+}
+#[tauri::command]
+fn show_quick(app: tauri::AppHandle) -> Res<()> {
+    let win = app
+        .get_webview_window("quick")
+        .ok_or("快速输入窗口不可用")?;
+    win.show().map_err(|e| e.to_string())?;
+    win.set_focus().map_err(|e| e.to_string())?;
+    win.emit("focus-input", ()).map_err(|e| e.to_string())
+}
+fn main() {
+    let quick = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyJ);
+    let stop = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyK);
+    let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(move |app, shortcut, event| {
+            if event.state() != ShortcutState::Pressed {
+                return;
+            }
+            if *shortcut == stop {
+                if let Some(state) = app.try_state::<Store>() {
+                    cancel(state);
+                }
+                let _ = app.emit_to("main", "stop", ());
+            } else if *shortcut == quick {
+                let _ = show_quick(app.clone());
+            }
+        })
+        .build();
+    tauri::Builder::default()
+        .plugin(shortcut_plugin)
+        .setup(move |app| {
+            let dir = app.path().app_data_dir()?;
+            fs::create_dir_all(&dir)?;
+            let db = Connection::open(dir.join("teachdesk.sqlite"))?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
+                 INSERT OR IGNORE INTO workspace VALUES(2,'');",
+            )?;
+            let shortcuts = app.global_shortcut().register(stop).is_ok()
+                && app.global_shortcut().register(quick).is_ok();
+            app.manage(Store {
+                db: Mutex::new(db),
+                stop: AtomicU64::new(0),
+                shortcuts,
+                key: Mutex::new(std::env::var("DEEPSEEK_API_KEY").unwrap_or_default()),
+                connection: Mutex::new(None),
+            });
+            let quick_win =
+                WebviewWindowBuilder::new(app, "quick", WebviewUrl::App("index.html".into()))
+                    .title("TeachDesk · 快速输入")
+                    .inner_size(560., 92.)
+                    .resizable(false)
+                    .center()
+                    .always_on_top(true)
+                    .visible(false)
+                    .build()?;
+            let win = quick_win.clone();
+            quick_win.on_window_event(move |e| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                    api.prevent_close();
+                    let _ = win.hide();
+                }
+            });
+            let handle = app.handle().clone();
+            app.get_webview_window("main")
+                .unwrap()
+                .on_window_event(move |e| {
+                    if let tauri::WindowEvent::Destroyed = e {
+                        cancel(handle.state::<Store>());
+                        handle.exit(0);
+                    }
+                });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            load,
+            save,
+            export_copy,
+            show_quick,
+            quick_task,
+            set_key,
+            desktop::windows,
+            desktop::desktop,
+            desktop::record,
+            desktop::activate,
+            cancel,
+            planner::reveal_helper,
+            planner::plan
+        ])
+        .run(tauri::generate_context!())
+        .expect("TeachDesk failed to start")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refuse_overwrite_and_wrong_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.md");
+        assert!(new_copy(&path, "yaml", "data").is_err());
+        new_copy(&path, "md", "original").unwrap();
+        assert!(new_copy(&path, "md", "changed").is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    }
+}

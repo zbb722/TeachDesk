@@ -1,0 +1,33 @@
+{
+  "name": "teachdesk",
+  "private": true,
+  "version": "0.4.0-alpha.3",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "desktop": "tauri dev",
+    "build": "tsc --noEmit && vite build",
+    "package": "tauri build --bundles app && codesign --force --sign - src-tauri/target/release/bundle/macos/TeachDesk.app",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "setup:dsh": "npm install --prefix \"$HOME/.teachdesk/runtime\" --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.3 node@24.22.3",
+    "test:native": "node tests/native.mjs",
+    "test:ui": "node tests/ui.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.9.0",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "yaml": "^2.8.2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.10.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.2",
+    "playwright-core": "^1.66.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}

@@ -1,0 +1,99 @@
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { parse, stringify } from 'yaml'
+import {
+  pack,
+  project,
+  unpack,
+  type Workspace,
+  type Skill,
+  type Project,
+  type Step,
+  type Target,
+  type Frame,
+} from './core.ts'
+
+export const native = isTauri()
+export const isQuick = native && getCurrentWindow().label === 'quick'
+export const showQuick = () => invoke('show_quick')
+const key = 'teachdesk.v2'
+export async function load() {
+  const info = native
+    ? await invoke<{ doc: string; shortcuts: boolean; dsh: boolean; key: boolean }>('load')
+    : { doc: localStorage.getItem(key), shortcuts: false, dsh: false, key: false }
+  const p = project('桌面助手')
+  const data: Workspace = info.doc ? JSON.parse(info.doc) : { projects: [p], current: p.id }
+  if (!data.projects.some((p) => p.id === data.current)) throw Error('项目索引异常，已停止自动保存')
+  return { ...info, data }
+}
+let writes = Promise.resolve()
+export function save(ws: Workspace) {
+  const doc = JSON.stringify(ws)
+  writes = writes
+    .catch(() => {})
+    .then(() => (native ? invoke<void>('save', { doc }) : localStorage.setItem(key, doc)))
+  return writes
+}
+export async function exportCopy(kind: 'project' | 'skill', body: string) {
+  await writes
+  if (native) return invoke<boolean>('export_copy', { kind, body })
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(new Blob([body], { type: 'application/octet-stream' }))
+  link.download = { project: 'TeachDesk.yaml', skill: 'SKILL.md' }[kind]
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 2000)
+  return true
+}
+export const projectText = (p: Project, withContext: boolean) => stringify(pack(p, withContext))
+export const fromText = (text: string) => unpack(parse(text, { maxAliasCount: 0, version: '1.2' }))
+export function markdown(s: Skill) {
+  return (
+    '---\n' +
+    stringify({ name: 'desktop-' + s.id.slice(0, 8), description: s.name }) +
+    '---\n\n# ' +
+    s.name +
+    '\n\n' +
+    s.note +
+    '\n\n目标应用为 ' +
+    s.bundle +
+    '。按名称点击要求窗口内唯一匹配，找不到时停止。坐标按窗口千分比定位，逐步核对并请求审批。\n\n~~~yaml\n' +
+    stringify({ steps: s.versions.at(-1) }) +
+    '~~~\n'
+  )
+}
+export const stop = () => {
+  if (native) void invoke('cancel')
+}
+export const revealHelper = () => invoke<void>('reveal_helper')
+export const setKey = (value: string) => invoke<boolean>('set_key', { value })
+export const windows = () => (native ? invoke<Target[]>('windows') : Promise.resolve([]))
+export async function desktop<T>(op: string, project: string, target?: Target, action?: Step) {
+  await writes
+  return invoke<T>('desktop', { op, project, target: target ?? null, action: action ?? null })
+}
+export async function activate(project: string, target: Target) {
+  await writes
+  return invoke<void>('activate', { project, target })
+}
+export async function record(project: string, target: Target, op: string) {
+  if (op === 'start') await writes
+  return invoke<Step[]>('record', { project, target, op })
+}
+export async function plan(input: unknown, image: Frame) {
+  const result = await invoke<string>('plan', { payload: JSON.stringify(input), image })
+  return JSON.parse(
+    result
+      .trim()
+      .replace(/^```(?:json)?/, '')
+      .replace(/```$/, ''),
+  )
+}
+export function on<T>(name: string, fn: (data: T) => void) {
+  if (!native) return
+  const p = listen<T>(name, (event) => fn(event.payload))
+  return () => {
+    void p.then((unlisten) => unlisten())
+  }
+}
+export const submitQuick = (text: string) => invoke('quick_task', { text })
