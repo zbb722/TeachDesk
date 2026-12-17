@@ -6,14 +6,14 @@
     'Segoe UI',
     sans-serif;
   -webkit-font-smoothing: antialiased;
-  color: #202530;
+  color: #222221;
   background: #fff;
-  --ink: #253959;
-  --muted: #626b78;
-  --line: #e6e8ec;
-  --border: #d9dde3;
-  --soft: #f6f7f9;
-  --active: #e4eaf3;
+  --ink: #222221;
+  --muted: #686865;
+  --line: #eaeae7;
+  --border: #ddddd9;
+  --soft: #f6f6f4;
+  --active: #ebeae7;
   --danger: #ae3737;
 }
 * {
@@ -104,7 +104,7 @@ button.primary {
   border-color: transparent;
 }
 button.primary:hover:not(:disabled) {
-  background: #364f78;
+  background: #41413f;
 }
 button.flat,
 .nav {
@@ -121,7 +121,7 @@ summary:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid #849fc6;
+  outline: 2px solid #93938f;
   outline-offset: 2px;
 }
 input:not([type='checkbox'], [type='file']),
@@ -149,7 +149,7 @@ textarea {
 }
 input::placeholder,
 textarea::placeholder {
-  color: #89919e;
+  color: #81817e;
 }
 label:not(.inline) {
   display: grid;
@@ -189,8 +189,8 @@ aside {
   flex: none;
   gap: 4px;
   overflow: auto;
-  background: #f5f6f8;
-  border-right: 1px solid #e9ebef;
+  background: #f8f8f6;
+  border-right: 1px solid #eaeae7;
   padding: 26px 14px 18px;
 }
 .brand {
@@ -198,11 +198,6 @@ aside {
   font-size: 19px;
   font-weight: 650;
   letter-spacing: -0.6px;
-  gap: 10px;
-}
-.brand img {
-  width: 28px;
-  height: 28px;
 }
 .project {
   width: 100%;
@@ -213,8 +208,8 @@ aside .project {
   padding: 10px 12px;
   margin: 23px 0 18px;
   background: #fff;
-  border-color: #e0e3e8;
-  color: #343c48;
+  border-color: #e2e2df;
+  color: #363634;
   gap: 10px;
 }
 .project span {
@@ -240,7 +235,7 @@ nav {
   gap: 12px;
   min-height: 40px;
   padding: 9px 13px;
-  color: #535c69;
+  color: #52524f;
   font-weight: 450;
 }
 .nav svg {
@@ -249,7 +244,7 @@ nav {
 }
 .nav:hover:not(:disabled),
 aside .project:hover:not(:disabled) {
-  background: #eceef1;
+  background: #efefec;
 }
 .nav.active,
 .nav.active:hover:not(:disabled) {
@@ -308,17 +303,17 @@ article.idle {
   border: 1px solid var(--border);
   border-radius: 15px;
   box-shadow:
-    0 2px 5px #1f2e4606,
-    0 8px 22px #1f2e4606;
+    0 2px 5px #19191606,
+    0 8px 22px #19191606;
 }
 .taskPanel:focus-within {
-  border-color: #a0b0c8;
-  box-shadow: 0 0 0 3px #2a48740a;
+  border-color: #a3a39e;
+  box-shadow: 0 0 0 3px #2626240a;
 }
 .target {
   min-height: 57px;
   padding: 10px 15px 10px 20px;
-  color: #3c4656;
+  color: #434341;
 }
 .target > svg {
   color: var(--muted);
@@ -373,7 +368,7 @@ article.idle {
   flex-wrap: wrap;
 }
 .mode {
-  color: #414a5a;
+  color: #494946;
   font-weight: 500;
 }
 .reference {
@@ -391,8 +386,8 @@ article.idle {
   stroke-width: 2;
 }
 .send.primary:disabled {
-  background: #e9edf2;
-  color: #8893a3;
+  background: #eeeeed;
+  color: #8b8b86;
   opacity: 1;
 }
 .box {
@@ -457,7 +452,7 @@ article.idle {
 .empty > svg {
   width: 30px;
   height: 30px;
-  color: #919baa;
+  color: #90908d;
   stroke-width: 1.4;
 }
 .empty h3 {
@@ -519,7 +514,7 @@ article.idle {
   inset: 0;
   display: grid;
   place-items: center;
-  background: #151c2b36;
+  background: #17171436;
   z-index: 4;
 }
 .modal {
@@ -529,7 +524,7 @@ article.idle {
   background: white;
   border-radius: 15px;
   padding: 22px;
-  box-shadow: 0 16px 60px #111b3033;
+  box-shadow: 0 16px 60px #16161433;
 }
 .modal .project {
   overflow-wrap: anywhere;
@@ -539,7 +534,7 @@ article.idle {
   bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
-  background: #232b37;
+  background: #262624;
   color: #fff;
   border-radius: 9px;
   padding: 11px 17px;
@@ -551,9 +546,6 @@ article.idle {
   height: 100vh;
   padding: 20px;
   gap: 12px;
-}
-.quick img {
-  width: 29px;
 }
 .quick input {
   flex: 1;
@@ -577,7 +569,7 @@ article.idle {
   transform: translate(-50%, -50%);
   border-radius: 50%;
   box-shadow: 0 0 0 2px #fff;
-  background: #34578988;
+  background: #28282488;
   border: 2px solid var(--ink);
 }
 pre {
@@ -621,9 +613,8 @@ pre {
     gap: 0;
     font-size: 0;
   }
-  .brand img {
-    width: 26px;
-    height: 26px;
+  .brand {
+    display: none;
   }
   aside .project {
     padding: 10px;

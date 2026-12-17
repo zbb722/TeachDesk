@@ -12,7 +12,7 @@ import {
   MousePointer2,
 } from 'lucide-react'
 import { bind, params, checkText, validate, describe, uid, keys, type Skill, type Step } from './core.ts'
-import { exportCopy, markdown } from './bridge.ts'
+import { appLabel, exportCopy, markdown, windowsHost } from './bridge.ts'
 
 export function StepFields({ s, change }: { s: Step; change: (next: Step) => void }) {
   return (
@@ -30,7 +30,7 @@ export function StepFields({ s, change }: { s: Step; change: (next: Step) => voi
         }}
       >
         <option value="click">坐标点击</option>
-        <option value="button">按名称点击</option>
+        {(!windowsHost || s.kind === 'button') && <option value="button">按名称点击</option>}
         <option value="type">输入文字</option>
         <option value="key">按键</option>
         <option value="scroll">滚动</option>
@@ -114,8 +114,7 @@ export function Studio({ bundle, skills, draft, setDraft, save, run, notify, tea
       notify(String(e))
     }
   }
-  if (draft)
-    return <Editor key={draft.id} {...{ draft, save, notify }} close={() => setDraft(undefined)} />
+  if (draft) return <Editor key={draft.id} {...{ draft, save, notify }} close={() => setDraft(undefined)} />
   return (
     <>
       {bundle && (
@@ -123,7 +122,7 @@ export function Studio({ bundle, skills, draft, setDraft, save, run, notify, tea
           <button
             className="primary"
             disabled={!bundle}
-            title={bundle || '请先在运行页授权应用'}
+            title={appLabel(bundle) || '请先在运行页授权应用'}
             onClick={() => setDraft(newSkill('新技能', [{ kind: 'click', x: 500, y: 500 }], bundle))}
           >
             <Plus />
@@ -146,7 +145,7 @@ export function Studio({ bundle, skills, draft, setDraft, save, run, notify, tea
         <section key={s.id} className="box stack">
           <div className="row split">
             <div className="row">
-              <h3 title={s.bundle}>{s.name}</h3>
+              <h3 title={appLabel(s.bundle)}>{s.name}</h3>
 
               {!s.approved && <span className="state">待审核</span>}
             </div>
@@ -245,9 +244,7 @@ function Editor({
             >
               {draft.versions.map((_, i) => (
                 <option key={i} value={i}>
-                  {i === draft.versions.length - 1
-                    ? '当前步骤'
-                    : draft.versions.length - i - 1 + ' 次修改前'}
+                  {i === draft.versions.length - 1 ? '当前步骤' : draft.versions.length - i - 1 + ' 次修改前'}
                 </option>
               ))}
             </select>
@@ -266,15 +263,10 @@ function Editor({
         </label>
         <label>
           操作说明
-          <input
-            maxLength={500}
-            value={note}
-            placeholder="可选"
-            onChange={(e) => setNote(e.target.value)}
-          />
+          <input maxLength={500} value={note} placeholder="可选" onChange={(e) => setNote(e.target.value)} />
         </label>
         <div className="row">
-          目标应用<span>{draft.bundle}</span>
+          目标应用<span>{appLabel(draft.bundle)}</span>
         </div>
       </section>
       {steps.map((s, i) => (

@@ -79,7 +79,6 @@ function Quick() {
         if (text.trim()) api.submitQuick(text).then(() => set(''))
       }}
     >
-      <img src="/mark.svg" />
       <input
         autoFocus
         ref={el}
@@ -285,8 +284,12 @@ function App({ status }: { status: Status }) {
     const a = api.on('stop', () => callbacks.current.stop()),
       b = api.on<string>('quick-task', (s) => callbacks.current.quick(s))
     function escape(e: KeyboardEvent) {
-      if (e.key === 'Escape' || (e.metaKey && e.shiftKey && e.code === 'KeyK')) callbacks.current.stop()
-      if (api.native && e.metaKey && e.shiftKey && e.code === 'KeyJ') {
+      if (
+        e.key === 'Escape' ||
+        ((api.windowsHost ? e.ctrlKey : e.metaKey) && e.shiftKey && e.code === 'KeyK')
+      )
+        callbacks.current.stop()
+      if (api.native && (api.windowsHost ? e.ctrlKey : e.metaKey) && e.shiftKey && e.code === 'KeyJ') {
         e.preventDefault()
         void api.showQuick()
       }
@@ -499,7 +502,7 @@ function App({ status }: { status: Status }) {
     })
   }
   async function scanButtons() {
-    if (!connected || !target) return []
+    if (api.windowsHost || !connected || !target) return []
     try {
       return await api.desktop<ButtonHint[]>('buttons', p.id, target)
     } catch {
@@ -614,10 +617,7 @@ function App({ status }: { status: Status }) {
         }}
       />{' '}
       <aside>
-        <div className="brand">
-          <img alt="" src="/mark.svg" />
-          TeachDesk
-        </div>
+        <div className="brand">TeachDesk</div>
         <button className="project" title={p.name} disabled={frozen} onClick={() => setMenu(true)}>
           <Folder />
           <span>{p.name}</span>
@@ -638,7 +638,7 @@ function App({ status }: { status: Status }) {
           >
             <Keyboard />
             <span>快速输入</span>
-            {status.shortcuts && <kbd>⇧⌘J</kbd>}
+            {status.shortcuts && <kbd>{api.windowsHost ? 'Ctrl ⇧ J' : '⇧⌘J'}</kbd>}
           </button>
         )}
         {nav(3)}
@@ -665,19 +665,25 @@ function App({ status }: { status: Status }) {
             {locked && (
               <button className="stop" onClick={cancel} title="停止">
                 <CircleStop />
-                停止 <kbd>{status.shortcuts ? '⇧⌘K' : 'Esc'}</kbd>
+                停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
               </button>
             )}
           </div>
           {page === 0 && !connected && perms && (
             <div className="row permissions">
-              <span>辅助功能 {perms.accessibility ? '已开启' : '未授权'}</span>
-              <span>屏幕录制 {perms.screenRecording ? '已开启' : '未授权'}</span>
+              <span>
+                {api.windowsHost ? '窗口控制' : '辅助功能'} {perms.accessibility ? '已开启' : '未授权'}
+              </span>
+              <span>
+                {api.windowsHost ? '窗口截图' : '屏幕录制'} {perms.screenRecording ? '已开启' : '未授权'}
+              </span>
               <div className="grow" />
-              <button className="flat" onClick={() => api.revealHelper().catch((e) => notify(msg(e)))}>
-                定位授权程序
-                <ArrowUpRight />
-              </button>
+              {!api.windowsHost && (
+                <button className="flat" onClick={() => api.revealHelper().catch((e) => notify(msg(e)))}>
+                  定位授权程序
+                  <ArrowUpRight />
+                </button>
+              )}
               <button className="flat" title="收起" onClick={() => setPerms(undefined)}>
                 <X />
               </button>
@@ -746,7 +752,9 @@ function App({ status }: { status: Status }) {
                   </>
                 )}
               </div>
-              {target && !allowed && p.allowed && <p className="notice">将替换 {p.allowed} 的授权</p>}
+              {target && !allowed && p.allowed && (
+                <p className="notice">将替换 {api.appLabel(p.allowed)} 的授权</p>
+              )}
               {page === 0 && (
                 <div className="composer">
                   <textarea
@@ -812,9 +820,7 @@ function App({ status }: { status: Status }) {
                     <button
                       className="send primary"
                       title="开始任务"
-                      disabled={
-                        locked || !connected || !task.trim() || (cloud && (!consent || !keyReady))
-                      }
+                      disabled={locked || !connected || !task.trim() || (cloud && (!consent || !keyReady))}
                       onClick={start}
                     >
                       <ArrowUp />
@@ -850,12 +856,7 @@ function App({ status }: { status: Status }) {
                     <h3>
                       {job.paused
                         ? '已暂停'
-                        : '第 ' +
-                          (job.history.length + 1) +
-                          ' 步 · ' +
-                          target?.name +
-                          ' · #' +
-                          target?.id}
+                        : '第 ' + (job.history.length + 1) + ' 步 · ' + target?.name + ' · #' + target?.id}
                     </h3>
                   </div>
                   <strong>{describe(job.steps[0])}</strong>
@@ -896,7 +897,7 @@ function App({ status }: { status: Status }) {
                   {(recording || !demo.length) && (
                     <button
                       className="primary"
-                      title={connected ? '记录点击和滚动，在本机识别按钮' : '记录点击和滚动'}
+                      title="记录点击和滚动"
                       disabled={busy || !allowed || (!!demo.length && !recording)}
                       onClick={toggleRecord}
                     >
@@ -937,9 +938,7 @@ function App({ status }: { status: Status }) {
                         type="checkbox"
                         checked={hints[i].use}
                         disabled={recording || busy}
-                        onChange={(e) =>
-                          setHints({ ...hints, [i]: { ...hints[i], use: e.target.checked } })
-                        }
+                        onChange={(e) => setHints({ ...hints, [i]: { ...hints[i], use: e.target.checked } })}
                       />
                       改用按钮「{hints[i].name}」
                     </label>
@@ -1010,10 +1009,7 @@ function App({ status }: { status: Status }) {
                       }
                     }}
                   >
-                    <img
-                      src={'data:' + frame.mimeType + ';base64,' + frame.data}
-                      alt="所选窗口最新截图"
-                    />
+                    <img src={'data:' + frame.mimeType + ';base64,' + frame.data} alt="所选窗口最新截图" />
                     {job && 'x' in job.steps[0] && (
                       <span
                         className="cross"
@@ -1032,7 +1028,7 @@ function App({ status }: { status: Status }) {
               teach={() => changePage(1)}
               bundle={p.allowed}
               run={(s, steps) => {
-                if (s.bundle !== target?.bundle) throw Error('请先在运行页连接 ' + s.bundle)
+                if (s.bundle !== target?.bundle) throw Error('请先在运行页连接 ' + api.appLabel(s.bundle))
                 queue(s.name, steps)
               }}
               save={(s) => {
@@ -1090,13 +1086,13 @@ function App({ status }: { status: Status }) {
                   />
                 </label>
                 <div className="row split">
-                  <p>已授权应用 · {p.allowed || '无'}</p>
+                  <p>已授权应用 · {api.appLabel(p.allowed) || '无'}</p>
                   {p.allowed && (
                     <button
                       onClick={() => {
                         disconnect()
                         setTarget(undefined)
-                        patch({ allowed: '' }, '撤销权限', p.allowed)
+                        patch({ allowed: '' }, '撤销权限', api.appLabel(p.allowed))
                       }}
                     >
                       撤销授权
@@ -1117,9 +1113,7 @@ function App({ status }: { status: Status }) {
                   </label>
                   <button
                     onClick={() =>
-                      api
-                        .exportCopy('project', api.projectText(p, withContext))
-                        .catch((e) => notify(msg(e)))
+                      api.exportCopy('project', api.projectText(p, withContext)).catch((e) => notify(msg(e)))
                     }
                   >
                     <Download />

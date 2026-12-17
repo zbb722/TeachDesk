@@ -13,6 +13,8 @@ try {
   })
   page.setDefaultTimeout(4500)
   await page.addInitScript(() => {
+    const windows = location.search === '?windows'
+    Object.defineProperty(navigator, 'userAgent', { value: windows ? 'Windows NT 10.0' : 'Macintosh' })
     window.isTauri = true
     window.dispatched = []
     window.plans = []
@@ -39,6 +41,7 @@ try {
           case 'set_key':
             return !!args.value
           case 'desktop':
+            if (args.op === 'check') return { accessibility: true, screenRecording: true }
             if (args.op === 'buttons')
               return [
                 { name: '应用筛选', rect: [110, 430, 100, 65] },
@@ -74,6 +77,7 @@ try {
   }
   await see('新任务')
   await picture('run-clean')
+  assert.equal(await page.locator('aside img').count(), 0)
   assert.ok(!/版本|alpha|v[0-9]|工作台|连接准备|逐步审批/.test(await page.locator('body').innerText()))
   await page.setViewportSize({ width: 850, height: 600 })
   await picture('narrow-clean')
@@ -178,6 +182,22 @@ try {
   await page.getByTitle('停止', { exact: true }).click()
   await see('已停止')
   assert.equal(await page.evaluate(() => window.dispatched.length), 3)
+  await page.goto('http://127.0.0.1:5173/?windows')
+  await see('Ctrl ⇧ J')
+  await click('检查权限')
+  await see('窗口截图 已开启')
+  assert.equal(await page.getByText('定位授权程序').count(), 0)
+  await page.getByLabel('目标窗口').selectOption('32')
+  await click('连接 DSH')
+  await see('测试控件')
+  await click('示范教学')
+  await click('开始录制')
+  await click('结束录制')
+  await see('点击 (123, 456)')
+  assert.equal(await page.getByText(/改用按钮/).count(), 0)
+  await click('手动添加')
+  assert.equal(await page.locator('option[value="button"]').count(), 0)
+  await picture('windows-teach')
   assert.deepEqual(errors, [])
   console.log('UI passed: teaching, review, replay, cloud consent and cancellation (mock IPC)')
 } finally {

@@ -15,6 +15,8 @@ import {
 } from './core.ts'
 
 export const native = isTauri()
+export const windowsHost = navigator.userAgent.includes('Windows NT')
+export const appLabel = (bundle: string) => bundle.replace(/#[a-f0-9]{64}$/, '')
 export const isQuick = native && getCurrentWindow().label === 'quick'
 export const showQuick = () => invoke('show_quick')
 const key = 'teachdesk.v2'

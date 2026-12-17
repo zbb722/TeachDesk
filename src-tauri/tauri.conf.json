@@ -18,5 +18,5 @@
       "capabilities": [{"identifier":"events","windows":["main","quick"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}]
     }
   },
-  "bundle": { "active":true, "targets":["app"], "icon":["icons/icon.png","icons/icon.icns"], "macOS":{"minimumSystemVersion":"14.0"} }
+  "bundle": { "active":true, "targets":["app"], "icon":["icons/icon.png","icons/icon.icns","icons/icon.ico"], "macOS":{"minimumSystemVersion":"14.0"} }
 }

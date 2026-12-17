@@ -1,0 +1,55 @@
+use super::*;
+use std::ffi::{c_char, c_void, CStr};
+
+extern "C" {
+    fn td_windows() -> *mut c_char;
+    fn td_events() -> *mut c_char;
+    fn td_start(pid: i32, wid: u32) -> bool;
+    fn td_end();
+    fn td_activate(pid: i32) -> bool;
+    fn td_front() -> i32;
+    fn free(ptr: *mut c_void);
+}
+fn decode(p: *mut c_char) -> Res<Value> {
+    if p.is_null() {
+        return Err("无法读取窗口".into());
+    }
+    unsafe {
+        let parsed = serde_json::from_slice(CStr::from_ptr(p).to_bytes());
+        free(p.cast());
+        parsed.map_err(|e| e.to_string())
+    }
+}
+pub(super) fn visible() -> Res<Vec<Target>> {
+    serde_json::from_value(decode(unsafe { td_windows() })?).map_err(|e| e.to_string())
+}
+
+pub(super) fn start(t: &Target) -> bool {
+    unsafe { td_start(t.pid, t.id) }
+}
+pub(super) fn stop() {
+    unsafe { td_end() }
+}
+pub(super) fn events() -> Res<Value> {
+    decode(unsafe { td_events() })
+}
+pub(super) fn activate(t: &Target) {
+    unsafe {
+        td_activate(t.pid);
+    }
+}
+pub(super) fn foreground(t: &Target) -> bool {
+    unsafe { td_front() == t.pid }
+}
+pub(super) fn selector(t: &Target) -> Res<String> {
+    Ok(t.pid.to_string())
+}
+pub(super) const PROVIDER: &str = "cua-mcp-provider";
+pub(super) const KEYBOARD: &str = "targetApp";
+
+pub(super) fn current(t: &Target) -> Res<bool> {
+    Ok(visible()?.contains(t))
+}
+pub(super) fn consent_label(t: &Target) -> Res<String> {
+    Ok(t.bundle.clone())
+}

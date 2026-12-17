@@ -139,8 +139,13 @@ fn show_quick(app: tauri::AppHandle) -> Res<()> {
     win.emit("focus-input", ()).map_err(|e| e.to_string())
 }
 fn main() {
-    let quick = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyJ);
-    let stop = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyK);
+    let modifier = if cfg!(windows) {
+        Modifiers::CONTROL
+    } else {
+        Modifiers::SUPER
+    };
+    let quick = Shortcut::new(Some(modifier | Modifiers::SHIFT), Code::KeyJ);
+    let stop = Shortcut::new(Some(modifier | Modifiers::SHIFT), Code::KeyK);
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
         .with_handler(move |app, shortcut, event| {
             if event.state() != ShortcutState::Pressed {

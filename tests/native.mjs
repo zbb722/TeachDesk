@@ -36,7 +36,7 @@ try {
   }))
   console.log(observed)
   assert.ok(
-    observed.button &&
+    (process.platform === 'win32' || observed.button) &&
       observed.click &&
       observed.tab &&
       observed.wheel &&

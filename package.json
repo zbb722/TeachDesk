@@ -10,9 +10,10 @@
     "package": "tauri build --bundles app && codesign --force --sign - src-tauri/target/release/bundle/macos/TeachDesk.app",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "setup:dsh": "npm install --prefix \"$HOME/.teachdesk/runtime\" --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.3 node@24.22.3",
+    "setup:dsh": "node scripts/setup-dsh.mjs",
     "test:native": "node tests/native.mjs",
-    "test:ui": "node tests/ui.mjs"
+    "test:ui": "node tests/ui.mjs",
+    "package:windows": "tauri build --bundles nsis"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
