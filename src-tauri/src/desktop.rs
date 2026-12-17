@@ -176,7 +176,7 @@ impl Session {
     agentPreset: ptc
     blockSystemInput: true
     connectTimeoutMs: 20000
-    screenshotTarget: {{longEdge: 1024, maxBytes: 600000}}
+    screenshotTarget: {{longEdge: 1440, maxBytes: 850000}}
     inputGap:
       activate: {{quietForMs: 150, maxWaitMs: 600, events: keyboard}}
       show: {{quietForMs: 150, maxWaitMs: 600, events: keyboard}}
@@ -300,22 +300,38 @@ impl Session {
     fn call(&mut self, code: &str, consent: bool, state: &Store, epoch: u64) -> Res<Value> {
         let result=self.request("tools/call",json!({"name":"cua_run_code","arguments":{"description":"TeachDesk scoped window operation","code":code,"timeoutMs":35000}}),consent,state,epoch)?;
         let blocks = result["content"].as_array().ok_or("DSH 未返回结果")?;
+        let mut img: Option<(Value, Value)> = None;
+        let mut json_val: Option<Value> = None;
         for b in blocks {
-            if b["type"] == "image"
+            if img.is_none()
+                && b["type"] == "image"
                 && b["data"].is_string()
                 && matches!(
                     b["mimeType"].as_str(),
                     Some("image/jpeg" | "image/png" | "image/webp")
                 )
             {
-                return Ok(json!({"data":b["data"],"mimeType":b["mimeType"]}));
+                img = Some((b["data"].clone(), b["mimeType"].clone()));
+            } else if json_val.is_none() {
+                if let Some(v) = b["text"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                {
+                    json_val = Some(v);
+                }
             }
-            if let Some(v) = b["text"]
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
-            {
-                return Ok(v);
+        }
+        if let Some((data, mime)) = img {
+            let mut obj = json!({"data": data, "mimeType": mime});
+            if let Some(hints) = json_val.as_ref().and_then(|v| v["hints"].as_str()) {
+                if !hints.is_empty() {
+                    obj["hints"] = json!(hints);
+                }
             }
+            return Ok(obj);
+        }
+        if let Some(v) = json_val {
+            return Ok(v);
         }
         Err("DSH 返回格式未知".into())
     }
@@ -573,7 +589,7 @@ impl Session {
             const mainWin = wins.find(w => w.windowId === surface.windowId);
             if (!mainWin) throw Error("WINDOW_CHANGED");
             const mb = mainWin.bounds;
-            const overlaps = (a, b) => a && b && a.x < b.x + b.width + 40 && a.x + a.width + 40 > b.x && a.y < b.y + b.height + 40 && a.y + a.height + 40 > b.y;
+            const overlaps = (a, b) => a && b && a.x < b.x + b.width + 120 && a.x + a.width + 120 > b.x && a.y < b.y + b.height + 120 && a.y + a.height + 120 > b.y;
             const popups = wins.filter(w => w.windowId !== surface.windowId && w.bounds && w.bounds.width >= 40 && w.bounds.height >= 24 && overlaps(w.bounds, mb) && (!w.title || w.bounds.width * w.bounds.height < mb.width * mb.height * 0.5));
             activeSurface = popups.length ? await targetApp.getWindow(popups[0].windowId) : surface;"#;
         let obs = if !self.screen {
@@ -586,9 +602,43 @@ impl Session {
             );
             self.call(&code, false, state, epoch)
         } else {
+            let hints_js = if cfg!(target_os = "macos") {
+                r#"let hints = '';
+                try {
+                  const w = wins.find(x => x.windowId === activeSurface.windowId) || mainWin;
+                  const b = w && w.bounds;
+                  if (b && b.width > 0 && b.height > 0) {
+                    const tree = await activeSurface.getAccessibilityTree({details:true, maxElements:320});
+                    const out = [];
+                    const seen = new Set();
+                    for (const line of String(tree || '').split('\n')) {
+                      const m = line.match(/^\s*- (?:\[\d+\] )?(AX(?:Button|MenuButton|PopUpButton|MenuItem|Link|Tab|RadioButton|CheckBox|TextField|SearchField|ComboBox|Row|OutlineRow|StaticText))\s+.*?"((?:[^"\\]|\\.)+)".*?bounds=\[(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\]/);
+                      if (!m || line.includes(' disabled ')) continue;
+                      const label = m[2].replace(/\\"/g, '"').trim();
+                      if (!label || label.length > 60) continue;
+                      const l = +m[3], t = +m[4], ew = +m[5], eh = +m[6];
+                      if (ew <= 0 || eh <= 0) continue;
+                      const cx = Math.round(((l + ew / 2 - b.x) / b.width) * 1000);
+                      const cy = Math.round(((t + eh / 2 - b.y) / b.height) * 1000);
+                      if (cx < 0 || cx > 999 || cy < 0 || cy > 999) continue;
+                      const item = `${m[1].slice(2)} "${label}" (${cx},${cy})`;
+                      if (seen.has(item)) continue;
+                      seen.add(item);
+                      out.push(item);
+                      if (out.length >= 120) break;
+                    }
+                    const kind = activeSurface.windowId === surface.windowId ? 'main' : 'popup';
+                    hints = `Surface: ${kind} ${Math.round(b.width)}x${Math.round(b.height)}` + (out.length ? '\n' + out.join('\n') : '');
+                  }
+                } catch {}
+                if (hints) inspect(JSON.stringify({hints}));"#
+            } else {
+                ""
+            };
             let code = format!(
                 r#"{{ {pick_surface}
-                inspect(await activeSurface.getScreenshot()); }}"#
+                inspect(await activeSurface.getScreenshot());
+                {hints_js} }}"#
             );
             self.call(&code, false, state, epoch)
         };

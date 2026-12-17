@@ -7,7 +7,7 @@ export type Target = {
   height: number
   icon?: string
 }
-export type Frame = { data: string; mimeType: string }
+export type Frame = { data: string; mimeType: string; hints?: string }
 export type ButtonHint = { name: string; rect: [number, number, number, number] }
 export type Step =
   | { kind: 'button'; name: string }
