@@ -45,7 +45,6 @@ import {
   localTask,
   checkText,
   validate,
-  decision,
   point,
   suggestButton,
   stepDelayMs,
@@ -63,12 +62,16 @@ import {
 } from './core'
 import { Studio, StepFields, newSkill } from './Studio'
 import * as api from './bridge'
+import { feedback, gestures, type PointerSample, makeExperience, readPlan, recall, settle, type Correction, type Feedback } from './experience.ts'
+import { Experiences } from './Experiences'
 import { startPerf } from './perf'
 import './style.css'
 
 type Permissions = { accessibility: boolean; screenRecording: boolean }
 type ThemeMode = 'system' | 'light' | 'dark'
-type ReadyCheck = { ready?: boolean; popupChanged?: boolean; foreground?: boolean }
+type ReadyCheck = { ready?: boolean; surfaceChanged?: boolean; foreground?: boolean }
+type DispatchResult = { dispatched?: boolean | null; surfaceChanged?: boolean; outcomeUnknown?: boolean; target?: Target | null }
+type SurfaceChange = 'not_dispatched' | 'unknown' | 'batch_interrupted'
 type Job = {
   title: string
   steps: Step[]
@@ -77,6 +80,19 @@ type Job = {
   checkpoint?: string
   ai: boolean
   paused: boolean
+}
+type LiveSignal = { ticket: number; pressed: boolean; keyboard: boolean }
+type LiveRun = {
+  ticket: number
+  surfaceRetries?: number
+  continuous: boolean
+  feedback: Feedback
+  using?: string
+  interrupted?: string
+  release?: () => void
+  keyboard?: boolean
+  correction?: Correction
+  lastDemo?: {bundle:string; afterStep:number; events:Correction["events"]}
 }
 type Status = Awaited<ReturnType<typeof api.load>>
 const isMacNative = api.native && !api.windowsHost
@@ -269,6 +285,11 @@ function App({ status }: { status: Status }) {
     active: false,
     failures: 0,
   })
+  const live = useRef<LiveRun | undefined>(undefined)
+  const [liveKey, setLiveKey] = useState(() => localStorage.getItem('teachdesk.liveKey') || 'F8')
+  const [teaching, setTeaching] = useState<'waiting' | 'held' | 'latched'>()
+  const [armed, setArmed] = useState<'key' | 'button'>()
+  const [experienceTab, setExperienceTab] = useState(false)
   const chatEnd = useRef<HTMLDivElement>(null)
   const seq = useRef(0)
   const timeout = useRef<number>(0)
@@ -367,6 +388,12 @@ function App({ status }: { status: Status }) {
   }
 
   function recordTurn(taskText: string, steps: Step[], status: Turn['status'], summary: string) {
+    const active = live.current
+    if (active) {
+      const outcome = settle(p, active.feedback, status === 'done')
+      if (outcome.experiences) patch(outcome)
+      endLive()
+    }
     const cleanTask = taskText.trim() || '桌面任务'
     const turn: Turn = {
       id: uid(),
@@ -431,8 +458,9 @@ function App({ status }: { status: Status }) {
     }
   }, [ws, busy])
 
-  const callbacks = useRef({ stop: () => {}, quick: (_s: string) => {} })
+  const callbacks = useRef({ signal: (_e: LiveSignal) => {}, stop: () => {}, quick: (_s: string) => {} })
   callbacks.current = {
+    signal: liveSignal,
     stop: () => cancel(),
     quick: (s) => {
       if (locked || demo.length || draft || menu) {
@@ -449,6 +477,7 @@ function App({ status }: { status: Status }) {
   }
 
   useEffect(() => {
+    const liveEvents = api.on<LiveSignal>('live-teach', (signal) => callbacks.current.signal(signal))
     const a = api.on('stop', () => callbacks.current.stop()),
       b = api.on<string>('quick-task', (s) => callbacks.current.quick(s))
     function escape(e: KeyboardEvent) {
@@ -468,13 +497,77 @@ function App({ status }: { status: Status }) {
     }
     window.addEventListener('keydown', escape)
     return () => {
+      liveEvents?.()
       a?.()
       b?.()
       window.removeEventListener('keydown', escape)
     }
   }, [])
 
+  function endLive() {
+    const active = live.current
+    live.current = undefined
+    active?.release?.()
+    if (active) void api.liveControl('disarm', active.ticket).catch(() => {})
+    setArmed(undefined)
+    setTeaching(undefined)
+  }
+
+  function liveSignal(event: LiveSignal) {
+    const active = live.current
+    if (!active || active.ticket !== event.ticket || !runMeta.current.active) return
+    if (!event.pressed) {
+      if (active.keyboard) active.release?.()
+      return
+    }
+    if (active.release) return
+    const released = new Promise<void>(resolve => { active.release = resolve })
+    active.keyboard = event.keyboard
+    setJob(undefined)
+    setActiveRun(true)
+    setTeaching('waiting')
+    void work('正在交接', async token => {
+      type Ready = { pending?: boolean; target?: Target; recording: boolean }
+      let ready: Ready
+      do {
+        ready = await api.liveControl<Ready>('ready', active.ticket)
+        if (token !== seq.current) return
+        if (ready.pending) await new Promise(resolve => setTimeout(resolve, 30))
+        if (token !== seq.current) return
+      } while (ready.pending)
+      setTarget(ready.target ?? undefined)
+      setTeaching(event.keyboard ? 'held' : 'latched')
+      setWaiting(ready.recording ? '你正在操作' : '已暂停，仅重新观察')
+      await released
+      if (token !== seq.current) return
+      setTeaching('waiting')
+      const result = await api.liveControl<{ticket:number;steps:PointerSample[]}>('finish', active.ticket)
+      if (token !== seq.current) {
+        void api.liveControl('disarm',result.ticket)
+        return
+      }
+      active.ticket = result.ticket
+      active.surfaceRetries = 0
+      active.release = undefined
+      const events = gestures(result.steps)
+      if (events.length && active.using) active.feedback.corrected.add(active.using)
+      active.using = undefined
+      active.correction = {
+        events,
+        interrupted: active.interrupted,
+        learn: !!p.learning && ready.recording && result.steps.length < 40 && events.length > 0 && events.length < 20,
+      }
+      active.interrupted = undefined
+      setTeaching(undefined)
+      setWaiting('正在观察窗口…')
+      const shot = await observe(token)
+      const meta = runMeta.current
+      await think(token, meta.task, meta.steps, shot, active.continuous)
+    }, true)
+  }
+
   function disconnect() {
+    endLive()
     setConnected(false)
     setFrame(undefined)
     chooseSkill('')
@@ -519,6 +612,7 @@ function App({ status }: { status: Status }) {
     if (locked) return notify('请先停止或完成任务')
     if (demo.length && page !== next) return notify('请生成草稿或清空示范')
     if (draft && page !== next) return notify('请先保存或退出编辑')
+    setExperienceTab(false)
     setPage(next)
     setDrawer(false)
     setPlusPop(false)
@@ -570,8 +664,8 @@ function App({ status }: { status: Status }) {
     }
   }
 
-  async function work(label: string, fn: (id: number) => Promise<void>) {
-    if (busy) return
+  async function work(label: string, fn: (id: number) => Promise<void>, takeover = false) {
+    if (busy && !takeover) return
     const token = ++seq.current
     setBusy(true)
     setWaiting(label)
@@ -581,6 +675,7 @@ function App({ status }: { status: Status }) {
     } catch (e) {
       if (token === seq.current) {
         const text = msg(e)
+        if (text === 'LIVE_INTERRUPTED' && live.current && !takeover) return
         if (runMeta.current.active) {
           recordTurn(runMeta.current.task, runMeta.current.steps, 'error', text)
           runMeta.current = { task: '', steps: [], active: false, failures: 0 }
@@ -611,9 +706,7 @@ function App({ status }: { status: Status }) {
       'observe',
       p.id,
       isGlobal ? undefined : t,
-      undefined,
-      withImage,
-      runMeta.current.active,
+      {includeImage: withImage, highlight:runMeta.current.active, ticket:live.current?.ticket},
     )
     if (id !== seq.current) throw Error('已停止')
     endPerf({
@@ -621,6 +714,7 @@ function App({ status }: { status: Status }) {
       bytes: next.bytes ?? next.data?.length ?? 0,
       inline: !!next.data,
     })
+    if (isGlobal && next.unbound) setTarget(undefined)
     setFrame(next)
     return next
   }
@@ -688,22 +782,55 @@ function App({ status }: { status: Status }) {
     )
   }
 
+  async function replan(token: number, previous: Job, continuous: boolean, change: SurfaceChange) {
+    const active = live.current
+    const uncertain = change === 'unknown'
+    if (!previous.ai || !active)
+      throw Error(uncertain ? '上一步结果未确认，已停止回放，请核对窗口' : '界面已变化，已停止回放，请核对窗口')
+    active.using = undefined
+    active.interrupted = undefined
+    if (uncertain) active.continuous = false
+    setActiveRun(true)
+    setJob(undefined)
+    setWaiting('界面已变化，正在重新观察')
+    if (change !== 'batch_interrupted') {
+      const retries = (active.surfaceRetries ?? 0) + 1
+      if (retries > 2) throw Error('界面连续变化，已停止执行，请等窗口稳定后重试')
+      active.surfaceRetries = retries
+      await new Promise((resolve) => setTimeout(resolve, 100 * retries))
+      if (token !== seq.current) return
+    }
+    const shot = await observe(token)
+    await think(token, previous.title, previous.history, shot, continuous && !uncertain, undefined, change)
+  }
+
   async function dispatchStep(token: number, currentJob: Job, continuous: boolean): Promise<void> {
     if (token !== seq.current || !runMeta.current.active) return
+    const active = live.current
     const step = currentJob.steps[0]
     const remaining = currentJob.steps.slice(1)
     const hasMore = remaining.length > 0
     setWaiting('正在执行 · ' + describe(step, true))
     const endExec = startPerf('ui.execute')
-    const res = await api.desktop<{ dispatched?: boolean; target?: Target | null }>(
+    const res = await api.desktop<DispatchResult>(
       'execute',
       p.id,
       globalMode ? undefined : targetRef.current,
-      step,
+      {action:step, ticket:active?.ticket},
     )
     endExec({ kind: step.kind, ai: currentJob.ai, remaining: remaining.length })
-    if (token !== seq.current) return
+    if (token !== seq.current) {
+      if (active && active === live.current && active.release && res?.dispatched)
+        runMeta.current.steps = [...currentJob.history, step]
+      return
+    }
+    if (res?.surfaceChanged && res.outcomeUnknown)
+      return replan(token, currentJob, continuous, 'unknown')
+    if (res?.surfaceChanged && res.dispatched === false)
+      return replan(token, currentJob, continuous, 'not_dispatched')
     if (res?.dispatched !== true) throw Error('操作未派发，已停止执行')
+    if (active) active.surfaceRetries = 0
+    if (active?.using) active.feedback.used.add(active.using)
     if (step.kind === 'switch') {
       if (!res.target) throw Error('未识别目标窗口，已停止执行')
       setTarget(res.target)
@@ -723,27 +850,27 @@ function App({ status }: { status: Status }) {
     if (hasMore) {
       if (!targetRef.current) throw Error('目标窗口已断开，已停止执行')
       const check = await api.desktop<ReadyCheck>(
-        'check_ready', p.id, globalMode ? undefined : targetRef.current,
+        'check_ready', p.id, globalMode ? undefined : targetRef.current, {ticket:active?.ticket},
       )
       if (token !== seq.current) return
       if (check?.ready !== true || check.foreground !== true)
         throw Error('目标窗口已变化或失焦，已停止执行')
-      if (check.popupChanged === false) {
+      if (check.surfaceChanged === false) {
         const nextJob = { ...currentJob, steps: remaining, history }
         setJob(nextJob)
         if (continuous) await dispatchStep(token, nextJob, true)
         return
       }
-      if (!currentJob.ai) throw Error('弹窗已变化，已停止技能回放')
+      if (check.surfaceChanged !== true) throw Error('无法确认当前窗口，已停止执行')
       runMeta.current.failures++
-    } else {
-      runMeta.current.failures = 0
+      return replan(token, { ...currentJob, history }, continuous, 'batch_interrupted')
     }
+    runMeta.current.failures = 0
 
     if (currentJob.ai) {
       setWaiting('正在观察窗口…')
       const shot = await observe(token)
-      await think(token, currentJob.title, history, shot, continuous, hasMore ? undefined : currentJob.checkpoint)
+      await think(token, currentJob.title, history, shot, continuous, currentJob.checkpoint)
       return
     }
 
@@ -767,6 +894,7 @@ function App({ status }: { status: Status }) {
     shot: Frame,
     continuous = false,
     checkpoint?: string,
+    surfaceChange?: SurfaceChange,
   ): Promise<void> {
     if (token !== seq.current) return
     if (history.length >= MAX_TASK_ACTIONS) {
@@ -792,19 +920,34 @@ function App({ status }: { status: Status }) {
       hasSkill: !!selectedSkill,
     })
     const endPlan = startPerf('ui.plan')
-    const raw = await api.plan(
-      context(p, title, targetRef.current, history, selectedSkill, {
-        globalMode,
-        windows: liveWins,
-        priorTurns,
-        reasoningEffort,
-        checkpoint,
+    const active = live.current
+    const target = targetRef.current
+    const correction = active?.correction
+    const lastDemo = active?.lastDemo
+    const experiences = active ? recall(p, target, title, active.feedback) : []
+    const raw = await api.plan({
+      ...context(p, title, target, history, selectedSkill, {
+        globalMode, windows: liveWins, priorTurns, reasoningEffort, checkpoint,
       }),
-      shot,
-      p.id,
-    )
+      ...(experiences.length ? { experiences } : {}),
+      ...(surfaceChange ? { surfaceChange } : {}),
+      ...(correction ? { correction } : {}),
+      ...(!correction && lastDemo && lastDemo.bundle === target?.bundle
+        ? {lastCorrection: { afterStep:lastDemo.afterStep, events:lastDemo.events }} : {}),
+    }, shot, p.id, active?.ticket)
     if (token !== seq.current) return
-    const response = decision(raw)
+    const { response, lesson, usedExperience } = readPlan(raw)
+    if (active) {
+      if (target && correction?.events.length)
+        active.lastDemo = {bundle:target.bundle, afterStep:history.length, events:correction.events}
+      if (target && correction?.learn) {
+        const learned = makeExperience(lesson, target, correction.events)
+        if (learned) active.feedback.candidates.push(learned)
+      }
+      active.correction = undefined
+      active.using = 'actions' in response ? experiences.find(e => e.id === usedExperience)?.id : undefined
+      active.interrupted = 'actions' in response ? response.reason : undefined
+    }
     endPlan({
       effort: reasoningEffort,
       batchSize: 'actions' in response ? response.actions.length : 0,
@@ -814,13 +957,13 @@ function App({ status }: { status: Status }) {
         title,
         steps: response.actions.slice(0, MAX_TASK_ACTIONS - history.length),
         checkpoint: response.checkpoint,
-        reason: response.reason,
+        reason: surfaceChange === 'unknown' ? '上一步结果未确认，请核对。' + response.reason : response.reason,
         ai: true,
         history,
         paused: false,
       }
       setJob(nextJob)
-      if (continuous) {
+      if (continuous && !(shot.unbound && history.length)) {
         await dispatchStep(token, nextJob, true)
       }
     } else {
@@ -862,6 +1005,13 @@ function App({ status }: { status: Status }) {
           setConnected(true)
           patch({}, '已开启全局模式', '按需切换常规桌面应用')
         }
+        const arm = await api.liveControl<{ ticket: number; registered: boolean }>('arm', undefined, liveKey)
+        if (seq.current !== token) {
+          void api.liveControl('disarm',arm.ticket)
+          return
+        }
+        live.current = { ticket: arm.ticket, continuous: autoRun, feedback: feedback() }
+        setArmed(arm.registered ? 'key' : 'button')
         await think(token, text, [], await observe(token, targetRef.current, globalMode), autoRun)
       })
     } else {
@@ -898,6 +1048,7 @@ function App({ status }: { status: Status }) {
   function approve(continuous = false) {
     if (!job || job.paused || (!globalMode && !target) || busy) return
     const currentJob = job
+    if (live.current) live.current.continuous = continuous || autoRun
     void work('执行操作', async (token) => {
       await dispatchStep(token, currentJob, continuous || autoRun)
     })
@@ -1004,13 +1155,27 @@ function App({ status }: { status: Status }) {
   const contextPreview =
     showContext && cloud && connected && target ? context(p, task, target, [], selectedSkill) : undefined
 
+  const takeoverButton = armed && (
+    <button
+      title={teaching ? '继续执行' : armed==='key' ? '按住 ' + liveKey + ' 临时接管，点击保持接管' : '点击保持接管'}
+      className={teaching ? 'takeover active' : 'takeover'}
+      disabled={teaching === 'waiting'}
+      onClick={() => {
+        if (teaching) live.current?.release?.()
+        else void api.liveControl('press', live.current?.ticket).catch(e => notify(msg(e)))
+      }}
+    >
+      {teaching ? '继续执行' : '接管'}
+      {!teaching && armed === 'key' && <kbd>{liveKey}</kbd>}
+    </button>
+  )
   if (shouldCompact) {
     const stepNo = job ? job.history.length + 1 : 1
     const targetName = target?.name || (globalMode ? '自动模式' : 'TeachDesk')
     return (
       <div className="mini-shell">
         <header className={'mini-bar' + (isMacNative ? ' mac' : '')} data-tauri-drag-region>
-          <span className={'mini-dot ' + (recording ? 'rec' : busy ? 'live' : 'wait')} />
+          <span className={'mini-dot ' + (teaching ? 'teaching' : recording ? 'rec' : busy ? 'live' : 'wait')} />
           {target?.icon && <img className="app-icon" src={target.icon} alt="" />}
           <span className="mini-title" data-tauri-drag-region>
             {targetName}
@@ -1045,6 +1210,15 @@ function App({ status }: { status: Status }) {
                 </button>
               </div>
             </>
+          ) : teaching ? (
+            <>
+              <div className="mini-status">{teaching === 'waiting' ? '正在交接…' : waiting}</div>
+              <div className="mini-sub">{teaching === 'held' ? '松开 ' + liveKey + ' 继续' : runMeta.current.task}</div>
+              <div className="mini-actions">
+                <button className="stop" onClick={cancel}>停止</button>
+                {takeoverButton}
+              </div>
+            </>
           ) : busy ? (
             <>
               <div className="mini-status">
@@ -1059,6 +1233,7 @@ function App({ status }: { status: Status }) {
                   <CircleStop />
                   停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
                 </button>
+                {takeoverButton}
               </div>
             </>
           ) : job ? (
@@ -1073,6 +1248,7 @@ function App({ status }: { status: Status }) {
                 <button className="stop" onClick={cancel}>
                   停止
                 </button>
+                {takeoverButton}
                 <button onClick={() => setJob({ ...job, paused: !job.paused })}>
                   {job.paused ? '继续' : '暂停'}
                 </button>
@@ -1259,6 +1435,7 @@ function App({ status }: { status: Status }) {
                 <Minimize2 />
               </button>
             )}
+            {takeoverButton}
             <button className="stop" onClick={cancel} title="停止">
               <CircleStop />
               停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
@@ -1867,9 +2044,18 @@ function App({ status }: { status: Status }) {
         {page === 2 && (
           <div className="page-wrap">
             <div className="page-head">
-              <h1>技能</h1>
+              <h1>{experienceTab ? '经验' : '技能'}</h1>
+              {!draft && (p.learning || !!p.experiences?.length) && (
+                <div className="segmented">
+                  <button className={!experienceTab ? 'active' : ''} onClick={() => setExperienceTab(false)}>技能</button>
+                  <button className={experienceTab ? 'active' : ''} onClick={() => setExperienceTab(true)}>经验</button>
+                </div>
+              )}
             </div>
-            <Studio
+            {experienceTab ? <Experiences project={p} patch={patch} convert={s => {
+              setExperienceTab(false)
+              setDraft(s)
+            }} /> : <Studio
               {...{ draft, setDraft, notify }}
               skills={p.skills}
               teach={() => changePage(1)}
@@ -1906,7 +2092,7 @@ function App({ status }: { status: Status }) {
                 patch({ skills: p.skills.filter((x) => x.id !== id) }, '删除技能', targetSkill?.name || '')
                 notify('已删除技能')
               }}
-            />
+            />}
           </div>
         )}
 
@@ -2007,6 +2193,19 @@ function App({ status }: { status: Status }) {
               </label>
             </section>
 
+            <section className="box stack">
+              <div className="row split">
+                <label htmlFor="live-key">按住接管</label>
+                <select id="live-key" value={liveKey} onChange={e => {
+                  localStorage.setItem('teachdesk.liveKey', e.target.value)
+                  setLiveKey(e.target.value)
+                }}>{['F7','F8','F9'].map(key => <option key={key}>{key}</option>)}</select>
+              </div>
+              <label className="inline">
+                <input type="checkbox" checked={!!p.learning} onChange={e => patch({learning:e.target.checked})}/>
+                <span>在当前项目中记住我的纠正</span>
+              </label>
+            </section>
             <ModelSettings
               ready={keyReady}
               update={(v) => {

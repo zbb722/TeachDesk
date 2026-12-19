@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_void, CStr};
 extern "C" {
     fn td_windows() -> *mut c_char;
     fn td_events() -> *mut c_char;
-    fn td_start(pid: i32, wid: u32) -> bool;
+    fn td_start(pid: i32, wid: u32, correction: bool) -> bool;
     fn td_end();
     fn td_activate(pid: i32) -> bool;
     fn td_front() -> i32;
@@ -26,11 +26,11 @@ pub(super) fn visible() -> Res<Vec<Target>> {
     serde_json::from_value(decode(unsafe { td_windows() })?).map_err(|e| e.to_string())
 }
 
-pub(super) fn start(t: Option<&Target>) -> bool {
+pub(super) fn start(t: Option<&Target>, correction: bool) -> bool {
     unsafe {
         match t {
-            Some(t) => td_start(t.pid, t.id),
-            None => td_start(0, 0),
+            Some(t) => td_start(t.pid, t.id, correction),
+            None => td_start(0, 0, false),
         }
     }
 }
@@ -45,6 +45,7 @@ pub(super) fn activate(t: &Target) {
         td_activate(t.pid);
     }
 }
+pub(super) use foreground as owner_front;
 pub(super) fn foreground(t: &Target) -> bool {
     unsafe { td_front() == t.pid }
 }

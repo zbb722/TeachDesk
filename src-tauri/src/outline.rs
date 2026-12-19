@@ -8,6 +8,7 @@ use windows_sys::{w, Win32::Graphics::Gdi::*};
 
 #[derive(Clone, Copy)]
 struct Cue {
+    teaching: bool,
     panel: HWND,
     target: HWND,
     pid: u32,
@@ -66,12 +67,15 @@ pub(crate) fn highlight(pid: i32, wid: u32, x: i32, y: i32) {
             }
         };
         let target = wid as usize as HWND;
-        let mark = if x >= 0 && y >= 0 {
+        let mark = if x == -2 {
+            None
+        } else if x >= 0 && y >= 0 {
             Some((x, y, Instant::now() + Duration::from_millis(420)))
         } else {
             old.filter(|c| c.target == target).and_then(|c| c.mark)
         };
         CUE.set(Some(Cue {
+            teaching: x == -2,
             panel,
             target,
             pid: pid as u32,
@@ -138,7 +142,11 @@ unsafe extern "system" fn events(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             GetClientRect(hwnd, &mut r);
             FillRect(dc, &r, GetStockObject(BLACK_BRUSH) as _);
             let scale = (windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as i32 / 96).max(1);
-            let color = 0x00d1b008;
+            let color = if CUE.get().is_some_and(|c| c.teaching) {
+                0x001f9ef5
+            } else {
+                0x00d1b008
+            };
             let pen = CreatePen(PS_SOLID, 2 * scale, color);
             let prev = SelectObject(dc, pen);
             let brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));

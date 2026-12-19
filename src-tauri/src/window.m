@@ -90,6 +90,7 @@ char *td_windows(void) {
     }
 }
 
+static NSPanel *tdPanel;
 static id monitor;
 static NSMutableArray *recorded;
 static NSTimeInterval lastScroll;
@@ -101,9 +102,9 @@ void td_end(void){
 }
 char *td_events(void){ return encoded(recorded?:@[]); }
 
-// Only mouse-down and vertical wheel events. Never subscribe to keyboard or clipboard data.
+// Pointer events only. Mouse-up is used to distinguish drags during live corrections.
 // When pid == 0 && wid == 0, record globally across any eligible foreground app (inserting switch steps).
-bool td_start(int pid,unsigned wid) {
+bool td_start(int pid,unsigned wid,bool correction) {
     td_end();
     recorded=[NSMutableArray new];
     lastScroll=-1;
@@ -111,9 +112,11 @@ bool td_start(int pid,unsigned wid) {
     bool global = (pid == 0 && wid == 0);
     NSRunningApplication *owner = global ? nil : [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if(!global && !eligible(owner)) return false;
-    monitor=[NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskScrollWheel
+    NSEventMask mask=NSEventMaskLeftMouseDown|NSEventMaskScrollWheel;
+    if (correction) mask |= NSEventMaskLeftMouseUp;
+    monitor=[NSEvent addGlobalMonitorForEventsMatchingMask:mask
         handler:^(NSEvent *e) {
-        if (recorded.count>=20 || (!global && owner.terminated)) {td_end(); return;}
+        if (recorded.count>=(correction ? 40 : 20) || (!global && owner.terminated)) {td_end(); return;}
         NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
         if (!front || !e.CGEvent) return;
         if (global) {
@@ -129,6 +132,7 @@ bool td_start(int pid,unsigned wid) {
             CGRect r;
             if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds],&r)
                 || !CGRectContainsPoint(r,pt) || [w[(id)kCGWindowAlpha] doubleValue]==0) continue;
+            if (tdPanel && [w[(id)kCGWindowNumber] intValue] == tdPanel.windowNumber) continue;
             if ([w[(id)kCGWindowOwnerPID] intValue] != wantPid) return;
             if (!global && [w[(id)kCGWindowNumber] unsignedIntValue] != wid) return;
             if(!bounds(w,&r))return;
@@ -141,10 +145,13 @@ bool td_start(int pid,unsigned wid) {
             if(scroll){
                 lastScroll=e.timestamp;
                 [recorded addObject:@{@"kind":@"scroll",@"x":@(x),@"y":@(y),@"delta":@(e.scrollingDeltaY>0?3:-3)}];
+            }else if(correction) {
+                NSString *kind=e.type==NSEventTypeLeftMouseUp ? @"up" : @"click";
+                [recorded addObject:@{@"kind":kind,@"x":@(x),@"y":@(y),@"ms":@(e.timestamp*1000)}];
             }else{
                 [recorded addObject:@{@"kind":@"click",@"x":@(x),@"y":@(y)}];
             }
-            if (recorded.count>=20) td_end();
+            if (recorded.count>=(correction ? 40 : 20)) td_end();
             return;
         }
     }];
@@ -159,6 +166,7 @@ int td_front(void) {return [NSWorkspace sharedWorkspace].frontmostApplication.pr
 
 // The cue lives above the target, outside the captured window and the input path.
 @interface TDOutline : NSView
+@property BOOL teaching;
 @property NSPoint point;
 @property NSTimeInterval until;
 @end
@@ -167,7 +175,7 @@ int td_front(void) {return [NSWorkspace sharedWorkspace].frontmostApplication.pr
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty {
     NSRectFillUsingOperation(dirty, NSCompositingOperationClear);
-    NSColor *accent = [NSColor colorWithSRGBRed:0.03 green:0.69 blue:0.82 alpha:1];
+    NSColor *accent = self.teaching ? [NSColor colorWithSRGBRed:0.96 green:0.62 blue:0.12 alpha:1] : [NSColor colorWithSRGBRed:0.03 green:0.69 blue:0.82 alpha:1];
     NSBezierPath *edge = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1.5, 1.5)
                                                       xRadius:10 yRadius:10];
     for (int pass = 0; pass < 2; pass++) {
@@ -191,7 +199,6 @@ int td_front(void) {return [NSWorkspace sharedWorkspace].frontmostApplication.pr
 }
 @end
 
-static NSPanel *tdPanel;
 static NSTimer *tracking;
 static int owner;
 static CGWindowID tracked;
@@ -247,7 +254,8 @@ void td_highlight(int pid, unsigned wid, int x, int y) {
         tdPanel.contentView = [TDOutline new];
     }
     TDOutline *view = (TDOutline *)tdPanel.contentView;
-    if (wid != tracked || pid != owner) view.until = 0;
+    view.teaching = x == -2;
+    if (view.teaching || wid != tracked || pid != owner) view.until = 0;
     tracked = wid;
     owner = pid;
     if (x >= 0 && y >= 0) {

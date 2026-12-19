@@ -34,6 +34,8 @@ try {
             window.saved = args.doc
             localStorage.setItem('mockWorkspace', args.doc)
             return
+          case 'live_control':
+            return { ticket: 1, registered: true }
           case 'set_compact_mode':
           case 'set_highlight':
           case 'plugin:event|listen':
@@ -51,7 +53,7 @@ try {
               ]
             if (args.op === 'observe')
               return { observationId: 'shot', mimeType: 'text/plain', data: '测试控件' }
-            if (args.op === 'check_ready') return { ready: true, foreground: true, popupChanged: false }
+            if (args.op === 'check_ready') return { ready: true, foreground: true, surfaceChanged: false }
             if (args.op === 'execute') {
               window.dispatched.push(args.action)
               return { dispatched: true }
@@ -201,9 +203,19 @@ try {
     budget: ['stopped', ['switch', ...Array(11).fill('tab')]],
     checkpoint: ['done', ['switch', 'return']],
     failures: ['done', ['switch', 'click', 'click', 'click']],
+    stale: ['done', ['switch', 'tab']],
+    unknown: ['done', ['switch', 'tab']],
+    churn: ['error', ['switch']],
+    'stop-replan': ['stopped', ['switch']],
+    'stale-skill': ['error', ['switch']],
     'popup-skill': ['error', ['switch']],
     'stop-skill': ['stopped', ['switch']],
     'reject-skill': ['error', ['switch']],
+    hold: ['done', ['switch', 'click', 'tab']],
+    latch: ['done', ['switch', 'click', 'tab']],
+    'cancel-hold': ['stopped', ['switch', 'click']],
+    'early-release': ['done', ['switch', 'click', 'tab']],
+    'late-plan': ['done', ['switch', 'tab']],
     'first-skill': ['done', ['switch', 'click', 'type']],
   }
   for (const [scenario, [status, ops]] of Object.entries(expected)) {
@@ -230,6 +242,7 @@ try {
         }
         const p = {
           id: 'p1',
+          learning: test !== 'latch',
           name: '通用',
           standalone: true,
           prompt: '',
@@ -241,8 +254,30 @@ try {
         }
         window.__TAURI_INTERNALS__ = {
           metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
-          transformCallback: () => 1,
+          transformCallback: (cb) => cb,
           invoke: async (cmd, a) => {
+            if (cmd === 'plugin:event|listen' && a.event === 'live-teach') {
+              state.signal = (pressed, keyboard = true) =>
+                a.handler({ payload: { ticket: 1, pressed, keyboard } })
+              return 1
+            }
+            if (cmd === 'live_control') {
+              if (a.op === 'arm') return { ticket: 1, registered: test !== 'latch' }
+              if (a.op === 'press') state.signal(true, false)
+              if (a.op === 'ready') {
+                if (!state.waited) {
+                  state.waited = true
+                  return { pending: true }
+                }
+                return { target: app, recording: true }
+              }
+              if (a.op === 'finish') {
+                state.finished = true
+                return { ticket: 3, steps: [click] }
+              }
+              if (a.op === 'disarm') state.disarmed = true
+              return
+            }
             if (cmd === 'load')
               return {
                 doc: JSON.stringify({ current: p.id, projects: [p] }),
@@ -258,11 +293,30 @@ try {
                 return { observationId: 'image', mimeType: 'image/webp' }
               }
               if (a.op === 'execute') {
+                if (state.finished && a.ticket !== 3) throw Error('stale dispatch')
+                if (
+                  a.action.kind === 'click' &&
+                  ['stale', 'unknown', 'churn', 'stop-replan', 'stale-skill'].includes(test)
+                ) {
+                  state.rejected = (state.rejected ?? 0) + 1
+                  if (test === 'stop-replan')
+                    setTimeout(
+                      () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })),
+                      20,
+                    )
+                  if (test === 'unknown')
+                    return { surfaceChanged: true, dispatched: null, outcomeUnknown: true }
+                  return { surfaceChanged: true, dispatched: false }
+                }
                 state.ops.push(a.action.kind === 'key' ? a.action.key : a.action.kind)
                 return { dispatched: true, target: app }
               }
               if (a.op === 'check_ready') {
                 state.checks++
+                if (['hold', 'latch', 'cancel-hold', 'early-release'].includes(test)) {
+                  state.checking = true
+                  await new Promise((resolve) => setTimeout(resolve, 500))
+                }
                 if (test === 'reject-skill') throw Error('窗口已断开')
                 if (test === 'stop-skill') {
                   window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
@@ -272,7 +326,7 @@ try {
                 return {
                   ready: true,
                   foreground: test !== 'focus',
-                  popupChanged: test === 'popup-skill' || test === 'failures',
+                  surfaceChanged: test === 'popup-skill' || test === 'failures',
                 }
               }
               return true
@@ -282,8 +336,25 @@ try {
               state.checkpoint = JSON.parse(a.payload).checkpoint
               state.plans.push(JSON.parse(a.payload).reasoningEffort)
               const n = state.plans.length
+              const { surfaceChange, completed } = JSON.parse(a.payload)
+              if (surfaceChange) state.recovery = { surfaceChange, completed, observed: state.observed }
+              if (test === 'late-plan' && n === 2) {
+                state.checking = true
+                await new Promise((resolve) => setTimeout(resolve, 500))
+              }
+              if (JSON.parse(a.payload).correction) {
+                state.correction = JSON.parse(a.payload).correction
+                return JSON.stringify({
+                  action: key,
+                  reason: '继续',
+                  lesson: { kind: 'preference', when: '测试演示', how: '选择项目', result: '显示项目' },
+                })
+              }
+              if (state.finished && n > 2) return JSON.stringify({ done: 'ok' })
               let actions
               if (n === 1) actions = [sw]
+              else if (test === 'churn') actions = [click, type]
+              else if (['stale', 'unknown'].includes(test) && n === 3) actions = [key]
               else if (test === 'budget' && n <= 5)
                 actions = Array.from({ length: n === 4 ? 4 : 5 }, () => key)
               else if (test === 'failures' && n < 5) actions = [{ ...click, x: n * 100 }, type]
@@ -300,6 +371,7 @@ try {
             }
             if (cmd === 'set_highlight') state.highlighted = a.visible
             if (cmd === 'cancel') state.cancelled = true
+            if (cmd === 'save') state.experiences = JSON.parse(a.doc).projects[0].experiences
             if (cmd === 'save')
               state.turns = JSON.parse(a.doc).projects[0].threads?.[0]?.turns?.map((x) => x.status)
             return true
@@ -325,14 +397,73 @@ try {
         await page.getByTitle('开始任务', { exact: true }).click()
       }
 
+      if (scenario === 'unknown') {
+        await page
+          .getByText(/上一步结果未确认/)
+          .first()
+          .waitFor()
+        assert.deepEqual(await page.evaluate(() => window.probe.ops), ['switch'])
+        await click('确认')
+      }
+      if (['hold', 'latch', 'cancel-hold', 'early-release', 'late-plan'].includes(scenario)) {
+        await page.waitForFunction(() => window.probe.checking)
+        if (scenario === 'latch') await click('接管')
+        else
+          await page.evaluate((early) => {
+            window.probe.signal(true)
+            window.probe.signal(true)
+            if (early) window.probe.signal(false)
+          }, scenario === 'early-release')
+        if (scenario !== 'early-release') {
+          await page.getByText('你正在操作', { exact: true }).waitFor()
+          await page.waitForTimeout(550)
+          assert.ok(!(await page.evaluate(() => window.probe.ops.includes('type'))))
+          if (scenario === 'cancel-hold') await click('停止')
+          else if (scenario === 'latch') await click('继续执行')
+          else await page.evaluate(() => window.probe.signal(false))
+        }
+      }
       await page.waitForFunction(() => window.probe.turns?.length && !window.probe.highlighted, undefined, {
         timeout: 5000,
       })
       const result = await page.evaluate(() => window.probe)
       assert.deepEqual(result.turns, [status], scenario)
       assert.deepEqual(result.ops, ops, scenario)
+      if (result.finished) {
+        assert.equal(result.correction.events.length, 1)
+        assert.ok(result.disarmed)
+        if (scenario === 'latch') assert.ok(!result.experiences)
+        else assert.equal(result.experiences[0].how, '选择项目')
+      }
+      if (scenario === 'hold') {
+        await click('展开侧边栏')
+        await click('技能')
+        await click('经验')
+        await click('编辑')
+        await page.getByLabel('操作经验').fill('选择目标项目')
+        await click('保存')
+        await page.getByText('选择目标项目').waitFor()
+        await click('转为技能')
+        await page.getByRole('button', { name: '审核并启用' }).waitFor()
+      }
       if (scenario === 'normal') assert.equal(result.checkpoint, 'test')
-      if (scenario === 'failures') assert.deepEqual(result.plans.slice(2, 4), ['low', 'high'])
+      if (scenario === 'failures') {
+        assert.deepEqual(result.plans.slice(2, 4), ['low', 'high'])
+        assert.equal(result.recovery.surfaceChange, 'batch_interrupted')
+        assert.equal(result.recovery.completed.length, 4)
+      }
+      if (['stale', 'unknown'].includes(scenario)) {
+        assert.equal(result.rejected, 1)
+        assert.deepEqual(
+          result.recovery.completed.map((s) => s.kind),
+          ['switch'],
+        )
+        assert.equal(result.recovery.observed, 3)
+        assert.equal(result.recovery.surfaceChange, scenario === 'unknown' ? 'unknown' : 'not_dispatched')
+      }
+      if (scenario === 'churn') assert.equal(result.rejected, 3)
+      if (scenario === 'stale-skill') assert.equal(result.plans.length, 0)
+      if (scenario === 'stop-replan') assert.equal(result.observed, 2)
       if (scenario === 'first-skill') assert.equal(result.observed, 0)
       if (scenario === 'stop-skill') assert.ok(result.cancelled)
       console.log(scenario, 'passed')

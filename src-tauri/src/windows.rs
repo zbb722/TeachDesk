@@ -209,14 +209,15 @@ struct Recorder {
     global: bool,
     last_pid: i32,
     last_scroll: Option<u32>,
-    steps: Vec<Action>,
+    steps: Vec<Value>,
+    correction: bool,
 }
 static RECORDER: std::sync::LazyLock<Mutex<Recorder>> = std::sync::LazyLock::new(Mutex::default);
 
 // Installed from the synchronous UI command on the WebView message loop.
 // Ignore injected events, overlays and clicks in other windows of the same app.
 unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> {
-    if e.flags & LLMHF_INJECTED != 0 {
+    if e.flags & LLMHF_INJECTED != 0 || (msg == WM_LBUTTONUP && !r.correction) {
         return None;
     }
     let t = if r.global {
@@ -266,18 +267,26 @@ unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> 
     };
     if r.global && r.last_pid != t.pid && r.steps.len() < 19 {
         r.last_pid = t.pid;
-        r.steps.push(Action::Switch {
-            app: t.name.clone(),
-        });
+        r.steps.push(json!(Action::Switch {
+            app: t.name.clone()
+        }));
     }
-    r.steps.push(step);
-    if r.steps.len() >= 20 {
+    if r.correction && msg != WM_MOUSEWHEEL {
+        let kind = if msg == WM_LBUTTONUP { "up" } else { "click" };
+        r.steps
+            .push(json!({"kind":kind, "x":x, "y":y, "ms":e.time}));
+    } else {
+        r.steps.push(json!(step));
+    }
+    if r.steps.len() >= if r.correction { 40 } else { 20 } {
         r.detach()
     }
     Some(())
 }
 unsafe extern "system" fn mouse(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && matches!(msg as u32, WM_LBUTTONDOWN | WM_MOUSEWHEEL) {
+    if code == HC_ACTION as i32
+        && matches!(msg as u32, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL)
+    {
         if let Ok(mut r) = RECORDER.try_lock() {
             capture(&mut r, msg as u32, &*(data as *const MSLLHOOKSTRUCT));
         }
@@ -297,7 +306,7 @@ impl Recorder {
         }
     }
 }
-pub(super) fn start(t: Option<&Target>) -> bool {
+pub(super) fn start(t: Option<&Target>, correction: bool) -> bool {
     let mut r = RECORDER.lock().unwrap();
     r.detach();
     let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0) };
@@ -306,6 +315,7 @@ pub(super) fn start(t: Option<&Target>) -> bool {
     }
     *r = Recorder {
         hook: hook as usize,
+        correction,
         selected: t.cloned(),
         global: t.is_none(),
         ..Recorder::default()
@@ -336,6 +346,13 @@ pub(super) fn focused(t: &Target, popup: u32) -> bool {
         GetWindowThreadProcessId(hwnd, &mut pid);
         pid == t.pid as u32 && (hwnd == handle(t) || hwnd as usize == popup as usize)
     }
+}
+pub(super) fn owner_front(t: &Target) -> bool {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+    }
+    pid == t.pid as u32
 }
 pub(super) fn desk_front() -> bool {
     let mut pid = 0;

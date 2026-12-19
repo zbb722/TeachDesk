@@ -45,15 +45,21 @@ The interface is in Chinese.
 3. Start recording in **示范教学** (Teach), demonstrate the steps in the target window, and return to stop recording. Coordinates run from 0 to 999 on each axis from the top left. Review them after layout changes.
 4. Create a draft and approve it in **技能库** (Skills). Connect to the same application to replay the skill with new parameters.
 
-Each project authorizes one application. Every action requires confirmation. Press Esc in the main window or use the global stop shortcut to cancel pending steps. Dispatched actions cannot be undone.
+In single-window mode, each project authorizes an application. Confirm actions individually or choose continuous execution. Press Esc in the main window or use the global stop shortcut to cancel pending steps. Dispatched actions cannot be undone.
+
+## Live corrections
+
+Hold **F8** during an AI task. Wait for the window border to turn amber, then show TeachDesk what to do. Release the key to discard queued actions and replan from the current window, keeping your confirmation mode. For hands-free control, click **接管** in the compact window and then **继续执行**. You can choose F7 or F9 in Settings. Some keyboards require Fn.
+
+Enable **在当前项目中记住我的纠正** in Settings to save reusable corrections after a completed task. Future tasks in the same project and application can use these suggestions. Under **技能 → 经验**, edit, forget, or convert a suggestion into a skill. After three successful reuses, replayable suggestions become drafts for review. Drag gestures provide context but cannot be replayed automatically.
 
 ## DeepSeek Flash and data
 
-Direct commands, recording, and replay work without a key. For natural language tasks, enter a [DeepSeek API key](https://platform.deepseek.com/api_keys) in **项目设置** (Project settings) or set `DEEPSEEK_API_KEY`. A key entered in the interface lasts for the current session and is shared across projects.
+Direct commands, recording, and skill replay work without a key. Enter a [DeepSeek API key](https://platform.deepseek.com/api_keys) in **设置** or set `DEEPSEEK_API_KEY` for AI tasks. Keys entered in Settings are stored in the application's SQLite database and shared across projects.
 
-After consent, each step sends DeepSeek the task, prompt, up to five relevant knowledge lines, selected demonstration, completed steps, and a screenshot or accessibility text. Tasks can use up to 12 steps and may incur API charges.
+With screen access enabled, planning sends DeepSeek the task, prompt, relevant knowledge, selected demonstration, recent conversation, actions, and a screenshot or accessibility text. After a takeover, the planner also receives the last observation if available and pointer actions in the target window. The correction recorder does not read keystrokes or clipboard data. Screen content may still be sensitive. Each AI task allows up to 12 steps and may incur API charges.
 
-Projects are stored in SQLite in the application data directory. YAML exports include skill descriptions, manually entered text, and step history. Prompts and knowledge are optional. Keys, grants, logs, and screenshots stay out of exports. Imported skills require fresh approval.
+Long-term learning is off by default. When enabled, a project can store summaries and replayable pointer steps. Each planning turn can use up to three matching suggestions. Project exports exclude experience records, unapproved drafts created from them, keys, permissions, logs, and screenshots. Exported skills include their steps and manually entered content. Imported skills require review.
 
 ## Build and test
 
@@ -61,5 +67,6 @@ Projects are stored in SQLite in the application data directory. YAML exports in
 - `npm test` and `npm run test:rust` run unit tests.
 - Start `npm run dev`, then run `npm run test:ui` in another terminal to test interactions with Chrome and a simulated desktop bridge.
 - `npm run test:native` verifies DSH actions in an isolated, offline Chrome window on macOS.
+- `npm run test:transitions` checks that TeachDesk discards stale clicks across popup and page changes in an isolated, offline Edge window, in both single-window and global modes.
 
 [MIT](LICENSE)

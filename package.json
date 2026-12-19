@@ -1,7 +1,7 @@
 {
   "name": "teachdesk",
   "private": true,
-  "version": "0.4.0-alpha.4",
+  "version": "0.4.0-alpha.5",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
@@ -12,6 +12,7 @@
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "setup:dsh": "node scripts/setup-dsh.mjs",
     "test:native": "node tests/native.mjs",
+    "test:transitions": "node tests/transitions.mjs",
     "test:ui": "node tests/ui.mjs",
     "package:windows": "tauri build --bundles nsis"
   },

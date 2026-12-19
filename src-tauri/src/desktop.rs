@@ -50,7 +50,7 @@ fn verify(t: &Target, project: &str, state: &Store) -> Res<()> {
         return Err("当前项目未授权此应用".into());
     }
     if !platform::current(t)? {
-        return Err("目标窗口已关闭、隐藏或大小变化，请重新选择".into());
+        return Err(TARGET_LOST.into());
     }
     Ok(())
 }
@@ -58,6 +58,14 @@ fn verify(t: &Target, project: &str, state: &Store) -> Res<()> {
 pub fn windows(window: WebviewWindow) -> Res<Vec<Target>> {
     main_only(&window)?;
     visible()
+}
+
+pub fn start_correction(t: &Target) -> bool {
+    platform::start(Some(t), true)
+}
+pub fn finish_correction() -> Res<Value> {
+    platform::stop();
+    platform::events()
 }
 
 pub fn stop_recording() {
@@ -80,7 +88,7 @@ pub fn record(
         if let Some(t) = target.as_ref() {
             verify(t, &project, &state)?;
         }
-        if !platform::start(target.as_ref()) {
+        if !platform::start(target.as_ref(), false) {
             return Err("无法监听鼠标事件".into());
         }
     } else if op == "poll" {
@@ -148,15 +156,42 @@ impl Action {
     }
 }
 
+const TARGET_LOST: &str = "目标窗口已关闭、隐藏或大小变化，请重新选择";
+const ROOT_MISSING: &str = "目标窗口暂时不可见，请检查原窗口";
+const VIEW_EXPIRED: &str = "界面已更新，请重新观察";
+fn view_error(message: &str) -> bool {
+    matches!(message, ROOT_MISSING | VIEW_EXPIRED)
+}
+
+// Only repeat reads. Each retry rechecks the original target and its authorization.
+fn retry_read<T>(mut read: impl FnMut() -> Res<T>) -> Res<T> {
+    let mut result = read();
+    for delay in [80, 180] {
+        if !result
+            .as_ref()
+            .is_err_and(|e| view_error(e) || e == TARGET_LOST)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(delay));
+        result = read();
+    }
+    result
+}
+
 // Observation, readiness checks and dispatch must resolve the same window.
 // Recheck inside the DSH request in case a menu changed during approval.
 const SURFACES: &str = r#"const wins = (await targetApp.getWindows()).filter(w => w.isOnScreen);
             const mainWin = wins.find(w => w.windowId === surface.windowId);
-            if (!mainWin) throw Error("WINDOW_CHANGED");
+            if (!mainWin) throw Error("ROOT_MISSING");
             const mb = mainWin.bounds;
             const overlaps = (a, b) => a && b && a.x < b.x + b.width + 120 && a.x + a.width + 120 > b.x && a.y < b.y + b.height + 120 && a.y + a.height + 120 > b.y;
             const popups = wins.filter(w => w.windowId !== surface.windowId && w.bounds && w.bounds.width >= 40 && w.bounds.height >= 24 && overlaps(w.bounds, mb) && (!w.title || w.bounds.width * w.bounds.height < mb.width * mb.height * 0.5));
-            const currentId = popups.length ? popups[0].windowId : surface.windowId;"#;
+            const current = popups[0] || mainWin;
+            const currentId = current.windowId;
+            // Only compare metadata inside DSH. Titles never enter the execution log.
+            const viewKey = w => JSON.stringify([w.windowId, w.title, w.bounds?.width, w.bounds?.height, mainWin.title]);
+            const changed = currentId !== activeSurface.windowId || (observedView !== null && observedView !== viewKey(current));"#;
 
 // Discard queued paints when a newer target, pause or stop wins the race.
 static CUE_VERSION: AtomicU64 = AtomicU64::new(0);
@@ -183,7 +218,9 @@ pub fn set_highlight(app: tauri::AppHandle, visible: bool) {
         let state = app.state::<Store>();
         if let Ok(connection) = state.connection.try_lock() {
             if let Some(session) = connection.as_ref() {
-                session.cue(None);
+                if live::guard(session.ticket).is_ok() {
+                    session.cue(None);
+                }
             }
         };
     } else {
@@ -197,6 +234,7 @@ pub fn clear_highlight(app: tauri::AppHandle) {
 }
 
 pub struct Session {
+    ticket: Option<u64>,
     app: Option<tauri::AppHandle>,
     epoch: u64,
     surface_id: u32,
@@ -267,6 +305,7 @@ impl Session {
             }
         });
         let mut s = Self {
+            ticket: None,
             app: None,
             epoch,
             surface_id: 0,
@@ -308,6 +347,7 @@ impl Session {
         epoch: u64,
     ) -> Res<Value> {
         active(state, epoch)?;
+        live::guard(self.ticket)?;
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","method":method,"id":self.id,"params":params}))?;
         let deadline = Instant::now() + Duration::from_secs(42);
@@ -336,7 +376,7 @@ impl Session {
                         .and_then(Value::as_array)
                         .is_some_and(|a| a.contains(&json!("Allow for this session")));
                 consent = false;
-                let result = if allow {
+                let result = if allow && live::guard(self.ticket).is_ok() {
                     json!({"action":"accept","content":{"decision":"Allow for this session"}})
                 } else {
                     json!({"action":"decline"})
@@ -357,6 +397,11 @@ impl Session {
                     .split(|c: char| !c.is_ascii_uppercase() && c != '_')
                     .find(|s| s.len() > 4 && s.contains('_'))
                     .unwrap_or("CUA");
+                match code {
+                    "ROOT_MISSING" => return Err(ROOT_MISSING.into()),
+                    "WINDOW_CHANGED" | "WINDOW_NOT_FOUND" => return Err(VIEW_EXPIRED.into()),
+                    _ => {}
+                }
                 return Err(format!(
                     "DSH 操作失败（{code}）。请检查权限和目标窗口，重新连接后再试。"
                 ));
@@ -431,7 +476,7 @@ impl Session {
                const candidates = (await targetApp.getWindows()).filter(w => w.isOnScreen && w.windowId === '{}');
                if (candidates.length !== 1) throw Error("WINDOW_CHANGED");
                const surface = await targetApp.getWindow(candidates[0].windowId);
-               let activeSurface = surface;
+               let activeSurface = surface; let observedView = null;
                inspect(JSON.stringify(surface.windowId === candidates[0].windowId))"#,
             json!(platform::selector(t)?),
             t.id
@@ -458,7 +503,7 @@ impl Session {
             .into());
         }
         self.call(
-            "const apps = new Map(); let targetApp = null; let surface = null; let activeSurface = null; inspect(JSON.stringify(true));",
+            "const apps = new Map(); let targetApp = null; let surface = null; let activeSurface = null; let observedView = null; inspect(JSON.stringify(true));",
             false,
             state,
             epoch,
@@ -509,35 +554,7 @@ impl Session {
             })
             .cloned();
         if let Some(t) = matched {
-            let sel = platform::selector(&t)?;
-            let activate_js = if cfg!(target_os = "macos") && !platform::foreground(&t) {
-                "try { await targetApp.activate(); } catch {}"
-            } else {
-                ""
-            };
-            let code = format!(
-                r#"{{ const sel = {};
-                let appObj = apps.get(sel);
-                if (!appObj) {{ appObj = await cua.getApp(sel); apps.set(sel, appObj); }}
-                const ws = (await appObj.getWindows()).filter(w => w.isOnScreen);
-                const chosen = ws.find(w => w.windowId === '{}');
-                if (!chosen) throw Error("WINDOW_CHANGED");
-                targetApp = appObj;
-                surface = await targetApp.getWindow(chosen.windowId);
-                activeSurface = surface;
-                {}
-                inspect(JSON.stringify(true)); }}"#,
-                json!(sel),
-                t.id,
-                activate_js
-            );
-            self.call(&code, true, state, epoch)?;
-            if cfg!(windows) {
-                platform::activate(&t);
-            }
-            self.surface_id = t.id;
-            self.current_target = Some(t.clone());
-            return Ok(json!({ "dispatched": true, "target": t }));
+            return self.switch_window(t, state, epoch);
         }
         if cfg!(windows) {
             return Err(format!("未找到正在运行的「{q}」窗口，请先打开该应用"));
@@ -563,7 +580,7 @@ impl Session {
             if (!ws.length) throw Error("WINDOW_CHANGED");
             targetApp = appObj;
             surface = await targetApp.getWindow(ws[0].windowId);
-            activeSurface = surface;
+            activeSurface = surface; observedView = null;
             inspect(JSON.stringify({{ windowId: surface.windowId, id: pick.id || '', name: pick.displayName || {} }})); }}"#,
             json!(q),
             json!(ql),
@@ -587,10 +604,94 @@ impl Session {
         self.current_target = Some(next_target.clone());
         Ok(json!({ "dispatched": true, "target": next_target }))
     }
+    fn switch_window(&mut self, t: Target, state: &Store, epoch: u64) -> Res<Value> {
+        let sel = platform::selector(&t)?;
+        let activate_js = if cfg!(target_os = "macos") && !platform::foreground(&t) {
+            "try { await targetApp.activate(); } catch {}"
+        } else {
+            ""
+        };
+        let code = format!(
+            r#"{{ const sel = {};
+                let appObj = apps.get(sel);
+                if (!appObj) {{ appObj = await cua.getApp(sel); apps.set(sel, appObj); }}
+                const ws = (await appObj.getWindows()).filter(w => w.isOnScreen);
+                const chosen = ws.find(w => w.windowId === '{}');
+                if (!chosen) throw Error("WINDOW_CHANGED");
+                targetApp = appObj;
+                surface = await targetApp.getWindow(chosen.windowId);
+                activeSurface = surface; observedView = null;
+                {}
+                inspect(JSON.stringify(true)); }}"#,
+            json!(sel),
+            t.id,
+            activate_js
+        );
+        self.call(&code, true, state, epoch)?;
+        if cfg!(windows) {
+            platform::activate(&t);
+        }
+        self.surface_id = t.id;
+        self.current_target = Some(t.clone());
+        Ok(json!({ "dispatched": true, "target": t }))
+    }
+    pub fn check_owner(&self) -> Res<()> {
+        if let Some(t) = &self.current_target {
+            if !platform::current(t)? || !(platform::owner_front(t) || platform::desk_front()) {
+                return Err("目标应用已变化，已停止执行".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn takeover_target(&self) -> Res<Option<&Target>> {
+        if let Some(t) = &self.current_target {
+            if !platform::current(t)?
+                || !(platform::focused(t, self.surface_id) || platform::desk_front())
+            {
+                return Err("目标窗口已变化或失焦，已停止执行".into());
+            }
+        }
+        Ok(self.current_target.as_ref())
+    }
+    pub fn teaching(&self, on: bool) {
+        if let (Some(app), Some(t)) = (&self.app, &self.current_target) {
+            paint(app, self.epoch, t.pid, t.id, on.then_some((-2, -2)));
+        }
+    }
     fn cue(&self, point: Option<(i32, i32)>) {
         if let (Some(app), Some(t)) = (&self.app, &self.current_target) {
             paint(app, self.epoch, t.pid, self.surface_id, point);
         }
+    }
+
+    fn verify_scope(
+        &self,
+        t: Option<&Target>,
+        project: &str,
+        state: &Store,
+        epoch: u64,
+    ) -> Res<()> {
+        if self.global.as_deref() != Some(project) {
+            let t = t.ok_or("请重新连接所选窗口")?;
+            if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
+                return Err("请重新连接所选窗口".into());
+            }
+        }
+        if let Some(t) = t {
+            retry_read(|| {
+                active(state, epoch)?;
+                live::guard(self.ticket)?;
+                verify(t, project, state)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn changed(&self, unknown: bool) -> Res<Value> {
+        self.check_owner()?;
+        let dispatched = (!unknown).then_some(false);
+        Ok(json!({"surfaceChanged":true, "dispatched":dispatched, "outcomeUnknown":unknown}))
     }
 
     fn check_ready(
@@ -601,31 +702,29 @@ impl Session {
         epoch: u64,
     ) -> Res<Value> {
         let span = perf::Span::start("desktop.check_ready");
-        let is_global = self.global.as_deref() == Some(project);
-        if !is_global {
-            let t = t.ok_or("请重新连接所选窗口")?;
-            if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
-                return Err("请重新连接所选窗口".into());
-            }
-            verify(t, project, state)?;
-        } else if self.current_target.is_none() {
-            return Ok(json!({"ready": false, "popupChanged": false, "foreground": false}));
+        self.verify_scope(t, project, state, epoch)?;
+        if self.current_target.is_none() {
+            return Ok(json!({"ready": false, "surfaceChanged": false, "foreground": false}));
         }
-
         let code = format!(
             r#"{{ {SURFACES}
-            inspect(JSON.stringify({{ready:true, popupChanged: currentId !== activeSurface.windowId}}));
+            inspect(JSON.stringify({{ready:true, surfaceChanged:changed, currentId}}));
         }}"#
         );
-        let mut res = self.call(&code, false, state, epoch)?;
+        let mut res = retry_read(|| self.call(&code, false, state, epoch))?;
+        let id = res
+            .as_object_mut()
+            .and_then(|v| v.remove("currentId"))
+            .and_then(|v| v.as_str()?.parse().ok())
+            .ok_or("无法检查目标窗口")?;
         let fg = self
             .current_target
             .as_ref()
-            .is_some_and(|t| platform::focused(t, self.surface_id));
+            .is_some_and(|t| platform::focused(t, id));
         res["foreground"] = json!(fg);
         span.finish(json!({
             "ready": res["ready"],
-            "popupChanged": res["popupChanged"],
+            "surfaceChanged": res["surfaceChanged"],
             "foreground": fg
         }));
         Ok(res)
@@ -637,13 +736,7 @@ impl Session {
         state: &Store,
         epoch: u64,
     ) -> Res<Vec<buttons::Button>> {
-        if self.global.as_deref() != Some(project) {
-            let t = t.ok_or("请重新连接所选窗口")?;
-            if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
-                return Err("请重新连接所选窗口".into());
-            }
-            verify(t, project, state)?;
-        }
+        self.verify_scope(t, project, state, epoch)?;
         if cfg!(windows) {
             return Ok(vec![]);
         }
@@ -663,13 +756,7 @@ impl Session {
         epoch: u64,
     ) -> Res<Value> {
         let is_global = self.global.as_deref() == Some(project);
-        if !is_global {
-            let t = t.ok_or("请重新连接所选窗口")?;
-            if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
-                return Err("请重新连接所选窗口".into());
-            }
-            verify(t, project, state)?;
-        }
+        self.verify_scope(t, project, state, epoch)?;
         if let Some(action) = op {
             let span = perf::Span::start("desktop.execute");
             let kind = action.kind_name();
@@ -689,8 +776,11 @@ impl Session {
             };
             let (mut expression, _) = action.encode()?;
             if let Action::Button { name } = &action {
-                let found = self
-                    .buttons(t, project, state, epoch)?
+                let rows = match self.buttons(t, project, state, epoch) {
+                    Err(e) if view_error(&e) => return self.changed(false),
+                    other => other?,
+                };
+                let found = rows
                     .into_iter()
                     .find(|b| b.name == *name)
                     .ok_or("没有找到唯一、可用的同名按钮，请改用坐标点击或重试")?;
@@ -698,33 +788,44 @@ impl Session {
                 point = Some(((x + w / 2.).round() as i32, (y + h / 2.).round() as i32));
                 expression = format!("activeSurface.invoke('{}')", found.id);
                 if !is_global {
-                    verify(t.unwrap(), project, state)?;
+                    self.verify_scope(t, project, state, epoch)?;
                 }
             }
             let target = self.current_target.as_ref().ok_or("未连接目标窗口")?;
             let already_front = platform::focused(target, self.surface_id);
             if !already_front {
-                if !platform::desk_front() {
-                    return Err("目标窗口已失焦，已停止执行".into());
-                }
-                platform::activate(target);
-                for _ in 0..10 {
-                    active(state, epoch)?;
-                    if platform::focused(target, self.surface_id) {
-                        break;
+                if platform::desk_front() {
+                    platform::activate(target);
+                    for _ in 0..10 {
+                        active(state, epoch)?;
+                        live::guard(self.ticket)?;
+                        if platform::focused(target, self.surface_id) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
                     }
-                    thread::sleep(Duration::from_millis(20));
                 }
                 if !platform::focused(target, self.surface_id) {
-                    return Err("无法聚焦目标窗口，已停止执行".into());
+                    // A new dialog may own focus, including after approval in the HUD.
+                    if platform::owner_front(target) {
+                        let ready = self.check_ready(t, project, state, epoch)?;
+                        if ready["surfaceChanged"] == true && ready["foreground"] == true {
+                            return self.changed(false);
+                        }
+                    }
+                    return Err("目标窗口已失焦，已停止执行".into());
                 }
             }
             active(state, epoch)?;
             self.cue(point);
             let code = format!(
                 r#"{{ {SURFACES}
-                if (currentId !== activeSurface.windowId) throw Error("WINDOW_CHANGED");
-                inspect(JSON.stringify(await {expression}));}}"#
+                if (changed) {{
+                    inspect(JSON.stringify({{surfaceChanged:true, dispatched:false}}));
+                }} else {{
+                    observedView = viewKey(current);
+                    inspect(JSON.stringify(await {expression}));
+                }} }}"#
             );
             let report = self.call(&code, false, state, epoch);
             span.finish(json!({
@@ -732,7 +833,15 @@ impl Session {
                 "alreadyFront": already_front,
                 "ok": report.as_ref().is_ok_and(|r| r["dispatched"] == true)
             }));
-            let report = report?;
+            let report = match report {
+                Ok(r) if r["surfaceChanged"] == true && r["dispatched"] == false => {
+                    return self.changed(false)
+                }
+                Err(e) if e == ROOT_MISSING => return self.changed(false),
+                // A provider error after entering the input API is not proof the action failed.
+                Err(e) if e == VIEW_EXPIRED => return self.changed(true),
+                other => other?,
+            };
             if report["dispatched"] != true {
                 return Err("DSH 未派发此操作".into());
             }
@@ -756,8 +865,8 @@ impl Session {
             if (popups.length) {
               try { activeSurface = await targetApp.getWindow(popups[0].windowId); } catch { activeSurface = surface; }
             }"#;
-        let obs = if !self.screen {
-            let code = format!(
+        let code = if !self.screen {
+            format!(
                 r#"{{ {SURFACES} {pick_surface}
                 let tree;
                 try {{
@@ -767,10 +876,10 @@ impl Session {
                   tree = await surface.getAccessibilityTree({{details:true, maxElements:240}});
                 }}
                 const w = wins.find(x => x.windowId === activeSurface.windowId) || mainWin;
+                observedView = viewKey(w);
                 inspect(JSON.stringify({{surfaceId:activeSurface.windowId,mimeType:"text/plain",
                   data:"Window bounds: "+JSON.stringify(w.bounds)+"\n"+tree.slice(0,18000)}}));}}"#
-            );
-            self.call(&code, false, state, epoch)
+            )
         } else {
             let hints_js = if cfg!(target_os = "macos") {
                 r#"let hints = '';
@@ -805,7 +914,7 @@ impl Session {
             } else {
                 "inspect(JSON.stringify({surfaceId:activeSurface.windowId}));"
             };
-            let code = format!(
+            format!(
                 r#"{{ {SURFACES} {pick_surface}
                 let shot;
                 try {{
@@ -819,14 +928,22 @@ impl Session {
                     shot = await surface.getScreenshot();
                   }}
                 }}
+                observedView = viewKey(wins.find(w => w.windowId === activeSurface.windowId) || mainWin);
                 inspect(shot);
                 {hints_js} }}"#
-            );
-            self.call(&code, false, state, epoch)
+            )
         };
-        let out = match obs {
+        let out = match retry_read(|| self.call(&code, false, state, epoch)) {
             Ok(v) => Ok(v),
-            Err(e) if is_global && e.contains("WINDOW_CHANGED") => {
+            Err(e)
+                if view_error(&e)
+                    && is_global
+                    && !visible()?.iter().any(|w| {
+                        self.current_target
+                            .as_ref()
+                            .is_some_and(|t| t.id == w.id && t.pid == w.pid)
+                    }) =>
+            {
                 self.current_target = None;
                 let list: Vec<String> = visible()?
                     .into_iter()
@@ -866,6 +983,7 @@ pub async fn desktop(
     action: Option<Action>,
     include_image: Option<bool>,
     highlight: Option<bool>,
+    ticket: Option<u64>,
 ) -> Res<Value> {
     main_only(&window)?;
     let app = window.app_handle().clone();
@@ -884,10 +1002,11 @@ pub async fn desktop(
             return Err("已拒绝，未开启全局模式".into());
         }
     } else if op != "check" && op != "disconnect" {
-        if let Some(t) = target.as_ref() {
-            verify(t, &project, &state)?;
-        } else if op == "connect" || op == "buttons" {
-            return Err("请先选择目标窗口".into());
+        if op == "connect" || op == "buttons" {
+            let t = target.as_ref().ok_or("请先选择目标窗口")?;
+            if op == "connect" {
+                verify(t, &project, &state)?;
+            }
         }
         let text = match op.as_str() {
             "connect" => Some(
@@ -949,6 +1068,11 @@ pub async fn desktop(
         }
         let session = connection.as_mut().ok_or("请先连接目标窗口")?;
         active(&state, session.epoch)?;
+        live::guard(ticket)?;
+        let resuming = live::needs_observation(ticket);
+        if resuming && op != "observe" { return Err("接管后需要重新观察窗口".into()); }
+        let had_target = session.current_target.is_some();
+        session.ticket = ticket;
         if op == "buttons" {
             let rows = session.buttons(target.as_ref(), &project, &state, epoch)?;
             return Ok(json!(rows));
@@ -956,10 +1080,11 @@ pub async fn desktop(
         if op == "check_ready" {
             return session.check_ready(target.as_ref(), &project, &state, epoch);
         }
-        if op == "execute" || op == "observe" {
-            state.observation.lock().unwrap().take();
-        }
         let switching = matches!(action, Some(Action::Switch{..}));
+        if op == "execute" || op == "observe" {
+            let old = state.observation.lock().unwrap().take();
+            if op == "execute" { live::remember(ticket,old,switching); }
+        }
         if switching {
             clear_highlight(app.clone());
         } else if op == "observe" && highlight == Some(true) {
@@ -973,11 +1098,16 @@ pub async fn desktop(
             epoch,
         );
         active(&state,epoch)?;
+        let unbound = session.current_target.is_none();
+        if resuming && result.is_ok() && had_target {
+            session.takeover_target()?.ok_or("接管的窗口已关闭，已停止执行")?;
+        }
         if result.is_ok() && (switching || (op == "observe" && highlight == Some(true))) {
             if session.current_target.is_some() { session.cue(None); }
             else { clear_highlight(app.clone()); }
         }
         if let Err(ref msg) = result {
+            if msg == "LIVE_INTERRUPTED" { return result; }
             clear_highlight(app.clone());
             if switching || msg.contains("超时") || msg.contains("连接中断") || msg.contains("MCP 请求失败") {
                 connection.take();
@@ -996,6 +1126,7 @@ pub async fn desktop(
                 let bytes = data.len();
                 let obs_id = uuid::Uuid::new_v4().to_string();
                 let mut out = json!({"observationId":obs_id,"mimeType":mime,"bytes":bytes,"hintCount":hint_count});
+                if unbound {out["unbound"]=json!(true);}
                 if include_image == Some(true) || mime == "text/plain" {
                     out["data"] = json!(data);
                     if let Some(h) = &hints { out["hints"] = json!(h); }
@@ -1015,6 +1146,33 @@ pub async fn desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transient_reads_are_bounded_and_never_retry_denials() {
+        let mut attempts = 0;
+        let result = retry_read(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(ROOT_MISSING.into()),
+                2 => Err(VIEW_EXPIRED.into()),
+                _ => Ok(42),
+            }
+        });
+        assert_eq!(result, Ok(42));
+        for (message, expected) in [
+            (TARGET_LOST, 3),
+            ("当前项目未授权此应用", 1),
+            ("已停止", 1),
+            ("LIVE_INTERRUPTED", 1),
+        ] {
+            let mut n = 0;
+            let _: Res<()> = retry_read(|| {
+                n += 1;
+                Err(message.into())
+            });
+            assert_eq!(n, expected);
+        }
+    }
+
     #[test]
     fn limited_actions() {
         for bad in [
@@ -1145,25 +1303,7 @@ fn disposable_window() {
         .collect();
     assert_eq!(targets.len(), 1);
     let target = &targets[0];
-    let state = Store {
-        db: Mutex::new(Connection::open_in_memory().unwrap()),
-        stop: AtomicU64::new(0),
-        shortcuts: false,
-        key: Mutex::new(String::new()),
-        connection: Mutex::new(None),
-        observation: Mutex::new(None),
-        saved_bounds: Mutex::new(None),
-    };
-    let ws = json!({"current":"test","projects":[{"id":"test","allowed":target.bundle}]});
-    let sql = state.db.lock().unwrap();
-    sql.execute(
-        "CREATE TABLE workspace(id INTEGER PRIMARY KEY, doc TEXT NOT NULL)",
-        [],
-    )
-    .unwrap();
-    sql.execute("INSERT INTO workspace VALUES(2,?1)", [ws.to_string()])
-        .unwrap();
-    drop(sql);
+    let state = test_store(target);
     assert!(verify(target, "different", &state).is_err());
     let mut session = Session::open(&state, 0).unwrap();
     session.bind("test", target, &state, 0).unwrap();
@@ -1176,7 +1316,7 @@ fn disposable_window() {
         .unwrap();
     assert_eq!(
         ready,
-        json!({"ready":true,"foreground":true,"popupChanged":false})
+        json!({"ready":true,"foreground":true,"surfaceChanged":false})
     );
     println!("Read window via {}", initial["mimeType"]);
     #[cfg(target_os = "macos")]
@@ -1209,7 +1349,9 @@ fn disposable_window() {
             .apply(Some(target), "test", Some(step), &state, 0)
             .unwrap();
         assert_eq!(result["dispatched"], true);
-        thread::sleep(Duration::from_millis(120));
+        // The test page changes its title asynchronously for each input event.
+        thread::sleep(Duration::from_millis(300));
+        observe(&mut session);
     }
     #[cfg(target_os = "macos")]
     {
@@ -1245,4 +1387,107 @@ fn disposable_window() {
             0
         )
         .is_err());
+}
+
+#[cfg(test)]
+fn test_store(target: &Target) -> Store {
+    let state = Store {
+        db: Mutex::new(Connection::open_in_memory().unwrap()),
+        stop: AtomicU64::new(0),
+        shortcuts: false,
+        key: Mutex::new(String::new()),
+        connection: Mutex::new(None),
+        observation: Mutex::new(None),
+        saved_bounds: Mutex::new(None),
+    };
+    let ws = json!({"current":"test","projects":[{"id":"test","allowed":target.bundle}]});
+    let sql = state.db.lock().unwrap();
+    sql.execute(
+        "CREATE TABLE workspace(id INTEGER PRIMARY KEY, doc TEXT NOT NULL)",
+        [],
+    )
+    .unwrap();
+    sql.execute("INSERT INTO workspace VALUES(2,?1)", [ws.to_string()])
+        .unwrap();
+    drop(sql);
+    state
+}
+
+#[test]
+#[ignore = "only for the disposable browser in tests/transitions.mjs"]
+fn disposable_transition() {
+    let pid = std::env::var("TEACHDESK_TEST_PID")
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let dir = std::path::PathBuf::from(std::env::var("TEACHDESK_SYNC").unwrap());
+    let targets: Vec<_> = visible()
+        .unwrap()
+        .into_iter()
+        .filter(|t| {
+            t.pid == pid
+                && (matches!(
+                    t.bundle.as_str(),
+                    "com.microsoft.edgemac" | "com.google.Chrome"
+                ) || (cfg!(windows) && matches!(t.name.as_str(), "msedge" | "chrome")))
+        })
+        .collect();
+    assert_eq!(targets.len(), 1);
+    let t = &targets[0];
+    let state = test_store(t);
+    for mode in 0..2 {
+        let sync = |stage: &str| {
+            let name = format!("sync {mode}-{stage}");
+            println!("{name}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !dir.join(&name).exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(30));
+            }
+            thread::sleep(Duration::from_millis(250));
+        };
+        let mut session = Session::open(&state, 0).unwrap();
+        let target = if mode == 0 {
+            session.bind("test", t, &state, 0).unwrap();
+            Some(t)
+        } else {
+            session.bind_global("test", &state, 0).unwrap();
+            session.switch_window(t.clone(), &state, 0).unwrap();
+            None
+        };
+        let observe = |s: &mut Session| s.apply(target, "test", None, &state, 0).unwrap();
+        let click = |s: &mut Session| {
+            s.apply(
+                target,
+                "test",
+                Some(Action::Click { x: 500, y: 600 }),
+                &state,
+                0,
+            )
+        };
+        assert_eq!(observe(&mut session)["surfaceId"], t.id.to_string());
+        let assert_stale = |s: &mut Session| {
+            let blocked = click(s).unwrap();
+            assert_eq!(blocked["dispatched"], false);
+            assert_eq!(blocked["surfaceChanged"], true);
+        };
+        sync("open");
+        assert_stale(&mut session);
+        let shot = observe(&mut session);
+        assert_ne!(shot["surfaceId"], t.id.to_string(), "popup not detected");
+        sync("close");
+        assert_stale(&mut session);
+        observe(&mut session);
+        sync("navigate");
+        assert_eq!(
+            session.check_ready(target, "test", &state, 0).unwrap()["surfaceChanged"],
+            true
+        );
+        assert_stale(&mut session);
+        for _ in 0..3 {
+            assert_eq!(observe(&mut session)["surfaceId"], t.id.to_string());
+            assert_eq!(click(&mut session).unwrap()["dispatched"], true);
+        }
+        sync("done");
+    }
 }

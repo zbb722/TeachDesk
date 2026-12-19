@@ -1456,3 +1456,20 @@ pre {
     gap: 2px;
   }
 }
+
+.mini-dot.teaching {
+  background: #e69b25;
+}
+.takeover.active {
+  background: #f5a62424;
+  border-color: #f5a62488;
+}
+.mini-actions .takeover {
+  margin-right: auto;
+  order: -1;
+  padding-inline: 8px;
+}
+.mini-actions:has(.takeover) button {
+  padding-inline: 8px;
+  white-space: nowrap;
+}

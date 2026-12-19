@@ -31,6 +31,14 @@ int main(int argc, char **argv) {
         fflush(stdout);
         tick(0.5);
         assert(view.until == 0);
+        td_highlight(pid, wid, -2, -2);
+        tick(0.05);
+        assert(view.teaching && tdPanel.ignoresMouseEvents && td_front() == pid);
+        assert(td_start(pid, wid, true));
+        tick(0.08);
+        td_end();
+        td_highlight(pid, wid, -1, -1);
+        assert(!view.teaching && monitor == nil);
         for (int i = 0; i < 900 && tdPanel.visible; i++) tick(0.1);
         td_highlight(0, 0, -1, -1);
         assert(!tracking && !tdPanel.visible);

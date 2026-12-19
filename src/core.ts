@@ -9,6 +9,7 @@ export type Target = {
 }
 export type Frame = {
   observationId?: string
+  unbound?: boolean
   data?: string
   mimeType: string
   hints?: string
@@ -31,6 +32,7 @@ export type Skill = {
   note: string
   versions: Step[][]
   approved: boolean
+  experienceId?: string
 }
 export type Turn = {
   id: string
@@ -57,6 +59,8 @@ export type Project = {
   skills: Skill[]
   history: { at: number; task: string; detail: string }[]
   threads?: Thread[]
+  learning?: boolean
+  experiences?: import('./experience.ts').Experience[]
 }
 export type Workspace = { current: string; projects: Project[] }
 export const keys = ['tab', 'return', 'escape', 'space', 'up', 'down', 'left', 'right']
@@ -338,7 +342,7 @@ export function pack(p: Project, withContext: boolean) {
     format: 'teachdesk/2',
     name: p.name,
     ...(withContext ? { prompt: p.prompt, knowledge: p.knowledge } : {}),
-    skills: p.skills.map(({ bundle, name, versions, note }) => ({ bundle, name, versions, note })),
+    skills: p.skills.filter(s => !s.experienceId || s.approved).map(({ bundle, name, versions, note }) => ({ bundle, name, versions, note })),
   }
 }
 export function unpack(raw: any): Project {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod buttons;
 mod desktop;
+mod live;
 mod perf;
 mod planner;
 use rusqlite::Connection;
@@ -252,6 +253,7 @@ fn set_key(window: WebviewWindow, state: State<Store>, value: String) -> Res<boo
 #[tauri::command]
 fn cancel(app: tauri::AppHandle, state: State<Store>) {
     state.stop.fetch_add(1, Ordering::SeqCst);
+    live::reset(&app, None);
     desktop::clear_highlight(app);
     desktop::stop_recording();
     planner::reset();
@@ -365,6 +367,7 @@ fn main() {
             desktop::windows,
             desktop::desktop,
             desktop::set_highlight,
+            live::live_control,
             desktop::record,
             desktop::activate,
             cancel,

@@ -125,9 +125,7 @@ export async function desktop<T>(
   op: string,
   project: string,
   target?: Target,
-  action?: Step,
-  includeImage?: boolean,
-  highlight?: boolean,
+  options: { action?: Step; includeImage?: boolean; highlight?: boolean; ticket?: number } = {},
 ) {
   if (op === 'connect' || op === 'connect_global' || op === 'buttons') {
     await flushSave()
@@ -136,9 +134,7 @@ export async function desktop<T>(
     op,
     project,
     target: target ?? null,
-    action: action ?? null,
-    highlight,
-    ...(includeImage !== undefined ? { includeImage } : {}),
+    ...options,
   })
 }
 export const setHighlight = (visible: boolean) => invoke<void>('set_highlight', { visible })
@@ -153,12 +149,13 @@ export async function record(project: string, target: Target | undefined, op: st
   return invoke<Step[]>('record', { project, target: target ?? null, op })
 }
 export { parseModelJson }
-export async function plan(input: unknown, image: Frame, project: string) {
+export async function plan(input: unknown, image: Frame, project: string, ticket?: number) {
   if (!image.observationId) throw Error('窗口画面已过期，请重新观察')
   const result = await invoke<string>('plan', {
     project,
     payload: JSON.stringify(input),
     observationId: image.observationId,
+    ticket,
   })
   return parseModelJson(result)
 }
@@ -172,3 +169,9 @@ export function on<T>(name: string, fn: (data: T) => void) {
 export const submitQuick = (text: string) => invoke('quick_task', { text })
 export const setCompactMode = (compact: boolean) =>
   native ? invoke<void>('set_compact_mode', { compact }).catch(() => {}) : Promise.resolve()
+
+export const liveControl = <T = void>(
+  op: 'arm' | 'disarm' | 'press' | 'ready' | 'finish',
+  ticket?: number,
+  key?: string,
+) => invoke<T>('live_control', { op, ticket, key })
