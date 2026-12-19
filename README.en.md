@@ -10,16 +10,17 @@ For example, to label a series of charts, show TeachDesk how to select the title
 
 ## How it works
 
-- **Run** connects to an open application through [DeepSeek Harness (DSH)](https://deepseek-harness.github.io/deepseek-harness/en/guide/computer-use). Describe a task or specify a click, text entry, key press, or scroll.
-- **Teach** records clicks and vertical scrolling in the selected window. Each demonstration holds up to 20 steps. Add keys, text, and parameters manually. The recorder ignores keystrokes and clipboard contents.
-- **Skills** lets you edit steps, review changes, and approve skills for replay. Export a skill as `SKILL.md` or share a project as YAML.
-- **Projects** keep prompts, knowledge, skills, activity logs, and application permissions separate.
+- **Run** controls desktop applications through [DeepSeek Harness (DSH)](https://deepseek-harness.github.io/deepseek-harness/en/guide/computer-use). Global auto mode is the default, connecting on demand and switching applications automatically, or you can lock to a single window from the top bar. Supports natural-language tasks, direct commands, and skill replay.
+- **Unified Floating Assistant & Live Supplements** merges quick input (`⇧⌘J` / `Ctrl+Shift+J`) and the execution HUD into a single always-on-top compact window. Click **补充** (or press the shortcut) mid-run to pause desktop dispatch immediately, add a new requirement, and replan from a fresh observation with your latest instruction taking precedence.
+- **Teach** records clicks, app switches, and vertical scrolling, automatically merging consecutive scrolls, flagging drags, and folding redundant bounces (with one-click restore). The recorder ignores keystrokes and clipboard contents.
+- **Skills** displays steps in natural language by default, with expandable technical details, per-step intent editing, parameter suggestions, and multi-demo fusion (**补充示范**) that preserves edit history and requires re-approval. Export as `SKILL.md` or share a project as YAML.
+- **Projects** keep prompts, knowledge, skills, experiences, activity logs, and application permissions separate.
 
 ## Platforms
 
-| Platform | Features | Quick input | Global stop |
+| Platform | Features | Floating assistant | Global stop |
 | --- | --- | --- | --- |
-| macOS 14+ · Apple Silicon | Window control, recording, and named buttons | ⇧⌘J | ⇧⌘K |
+| macOS 14+ · Apple Silicon | Global/window control, smart recording, and named buttons | ⇧⌘J | ⇧⌘K |
 | Windows x64 · Preview | Window control and recording, pending compatibility testing | Ctrl+Shift+J | Ctrl+Shift+K |
 
 On macOS, enable Accessibility for **DSH Computer Use** in Privacy & Security. Screen Recording enables screenshots. Without it, TeachDesk reads accessibility text. Keep only one target application window visible when entering text or pressing keys.
@@ -40,16 +41,16 @@ For a packaged app, install Node.js 24 and run `npm run setup:dsh` once. On macO
 
 The interface is in Chinese.
 
-1. Open the target application. In **运行任务** (Run), select its window, authorize the application, and connect to DSH.
+1. Start directly in global auto mode—enter a task and TeachDesk connects on demand—or pick and authorize a specific window from the top-left selector.
 2. Choose **本地指令** (Direct commands). Try `按 tab` to press Tab or `向下滚动 3 行` to scroll down three lines. Review and confirm the action.
-3. Start recording in **示范教学** (Teach), demonstrate the steps in the target window, and return to stop recording. Coordinates run from 0 to 999 on each axis from the top left. Review them after layout changes.
-4. Create a draft and approve it in **技能库** (Skills). Connect to the same application to replay the skill with new parameters.
+3. Start recording in **示范教学** (Teach) and demonstrate your workflow. When stopped, TeachDesk cleans redundant steps automatically while allowing you to restore folded events or select matched button names. Coordinates run from 0 to 999 on each axis from the top left.
+4. Create a draft and approve it in **技能库** (Skills). In global mode, any approved skill can run directly and switch to its target app automatically; in single-window mode, cross-app skills prompt before switching scope.
 
 In single-window mode, each project authorizes an application. Confirm actions individually or choose continuous execution. Press Esc in the main window or use the global stop shortcut to cancel pending steps. Dispatched actions cannot be undone.
 
 ## Live corrections
 
-Hold **F8** during an AI task. Wait for the window border to turn amber, then show TeachDesk what to do. Release the key to discard queued actions and replan from the current window, keeping your confirmation mode. For hands-free control, click **接管** in the compact window and then **继续执行**. You can choose F7 or F9 in Settings. Some keyboards require Fn.
+Hold **F8** during an AI task. Wait for the window border to turn amber, then show TeachDesk what to do. Release the key to discard queued actions and replan from the current window, keeping your confirmation mode. For hands-free control, click **接管** in the compact window (with an optional short note) and then **继续执行**. You can choose F7 or F9 in Settings. Some keyboards require Fn.
 
 Enable **在当前项目中记住我的纠正** in Settings to save reusable corrections after a completed task. Future tasks in the same project and application can use these suggestions. Under **技能 → 经验**, edit, forget, or convert a suggestion into a skill. After three successful reuses, replayable suggestions become drafts for review. Drag gestures provide context but cannot be replayed automatically.
 
