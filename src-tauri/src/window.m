@@ -92,6 +92,7 @@ char *td_windows(void) {
 
 static NSPanel *tdPanel;
 static id monitor;
+static id appObserver;
 static NSMutableArray *recorded;
 static NSTimeInterval lastScroll;
 static pid_t lastPid;
@@ -99,10 +100,12 @@ void td_end(void){
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ td_end(); }); return; }
     if (monitor) [NSEvent removeMonitor:monitor];
     monitor=nil;
+    if (appObserver) [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:appObserver];
+    appObserver=nil;
 }
 char *td_events(void){ return encoded(recorded?:@[]); }
 
-// Pointer events only. Mouse-up is used to distinguish drags during live corrections.
+// Pointer events + app activation in global mode. Mouse-up & timestamps distinguish drags and double-clicks.
 // When pid == 0 && wid == 0, record globally across any eligible foreground app (inserting switch steps).
 bool td_start(int pid,unsigned wid,bool correction) {
     td_end();
@@ -110,13 +113,29 @@ bool td_start(int pid,unsigned wid,bool correction) {
     lastScroll=-1;
     lastPid=0;
     bool global = (pid == 0 && wid == 0);
+    int limit = correction ? 40 : 60;
     NSRunningApplication *owner = global ? nil : [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if(!global && !eligible(owner)) return false;
-    NSEventMask mask=NSEventMaskLeftMouseDown|NSEventMaskScrollWheel;
-    if (correction) mask |= NSEventMaskLeftMouseUp;
+    if (global) {
+        appObserver = [[NSWorkspace sharedWorkspace].notificationCenter
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            if (!monitor || (int)recorded.count >= limit - 1) return;
+            NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+            if (!eligible(app) || app.processIdentifier == lastPid) return;
+            lastPid = app.processIdentifier;
+            NSString *bid = app.bundleIdentifier ?: @"";
+            NSString *name = app.localizedName ?: bid;
+            NSTimeInterval ms = NSProcessInfo.processInfo.systemUptime * 1000.0;
+            [recorded addObject:@{@"kind":@"switch",@"app":bid.length ? bid : name,@"name":name,@"ms":@(ms)}];
+        }];
+    }
+    NSEventMask mask=NSEventMaskLeftMouseDown|NSEventMaskLeftMouseUp|NSEventMaskScrollWheel;
     monitor=[NSEvent addGlobalMonitorForEventsMatchingMask:mask
         handler:^(NSEvent *e) {
-        if (recorded.count>=(correction ? 40 : 20) || (!global && owner.terminated)) {td_end(); return;}
+        if ((int)recorded.count>=limit || (!global && owner.terminated)) {td_end(); return;}
         NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
         if (!front || !e.CGEvent) return;
         if (global) {
@@ -138,20 +157,20 @@ bool td_start(int pid,unsigned wid,bool correction) {
             if(!bounds(w,&r))return;
             long x=MIN(999, MAX(0, (long)(1000*(pt.x-r.origin.x)/r.size.width)));
             long y=MIN(999, MAX(0, (long)(1000*(pt.y-r.origin.y)/r.size.height)));
-            if (global && lastPid != wantPid && recorded.count < 19) {
+            if (global && lastPid != wantPid && (int)recorded.count < limit - 1) {
                 lastPid = wantPid;
-                [recorded addObject:@{@"kind":@"switch",@"app":front.localizedName?:front.bundleIdentifier}];
+                NSString *bid = front.bundleIdentifier ?: @"";
+                NSString *name = front.localizedName ?: bid;
+                [recorded addObject:@{@"kind":@"switch",@"app":bid.length ? bid : name,@"name":name,@"ms":@(e.timestamp*1000)}];
             }
             if(scroll){
                 lastScroll=e.timestamp;
-                [recorded addObject:@{@"kind":@"scroll",@"x":@(x),@"y":@(y),@"delta":@(e.scrollingDeltaY>0?3:-3)}];
-            }else if(correction) {
+                [recorded addObject:@{@"kind":@"scroll",@"x":@(x),@"y":@(y),@"delta":@(e.scrollingDeltaY>0?3:-3),@"ms":@(e.timestamp*1000)}];
+            }else {
                 NSString *kind=e.type==NSEventTypeLeftMouseUp ? @"up" : @"click";
                 [recorded addObject:@{@"kind":kind,@"x":@(x),@"y":@(y),@"ms":@(e.timestamp*1000)}];
-            }else{
-                [recorded addObject:@{@"kind":@"click",@"x":@(x),@"y":@(y)}];
             }
-            if (recorded.count>=(correction ? 40 : 20)) td_end();
+            if ((int)recorded.count>=limit) td_end();
             return;
         }
     }];

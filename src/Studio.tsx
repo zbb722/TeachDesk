@@ -10,8 +10,17 @@ import {
   BookOpen,
   SquarePen,
   MousePointer2,
+  Sparkles,
 } from 'lucide-react'
-import { bind, params, checkText, validate, describe, uid, keys, type Skill, type Step } from './core.ts'
+import { bind, params, checkText, validate, uid, keys, type Skill, type Step } from './core.ts'
+import {
+  describeSemanticStep,
+  detectParamCandidates,
+  ensureSemanticSteps,
+  skillApplications,
+  stepTechnicalSummary,
+  type SemanticStep,
+} from './skill.ts'
 import { appLabel, exportCopy, markdown, windowsHost } from './bridge.ts'
 
 export function StepFields({ s, change }: { s: Step; change: (next: Step) => void }) {
@@ -24,6 +33,7 @@ export function StepFields({ s, change }: { s: Step; change: (next: Step) => voi
           const kind = e.target.value
           if (kind === 'type') change({ kind, text: '' })
           if (kind === 'button') change({ kind, name: '' })
+          if (kind === 'switch') change({ kind, app: '' })
           if (kind === 'click') change({ kind, x: 500, y: 500 })
           if (kind === 'key') change({ kind, key: 'tab' })
           if (kind === 'scroll') change({ kind, x: 500, y: 500, delta: -3 })
@@ -31,6 +41,7 @@ export function StepFields({ s, change }: { s: Step; change: (next: Step) => voi
       >
         <option value="click">坐标点击</option>
         {(!windowsHost || s.kind === 'button') && <option value="button">按名称点击</option>}
+        <option value="switch">切换应用</option>
         <option value="type">输入文字</option>
         <option value="key">按键</option>
         <option value="scroll">滚动</option>
@@ -42,6 +53,15 @@ export function StepFields({ s, change }: { s: Step; change: (next: Step) => voi
           placeholder="按钮名称"
           value={s.name}
           onChange={(e) => change({ ...s, name: e.target.value })}
+        />
+      )}
+      {s.kind === 'switch' && (
+        <input
+          aria-label="目标应用"
+          maxLength={100}
+          placeholder="应用名称或标识"
+          value={s.app}
+          onChange={(e) => change({ ...s, app: e.target.value })}
         />
       )}
       {s.kind === 'type' && (
@@ -87,6 +107,7 @@ export function StepFields({ s, change }: { s: Step; change: (next: Step) => voi
     </div>
   )
 }
+
 type Props = {
   bundle: string
   skills: Skill[]
@@ -96,11 +117,14 @@ type Props = {
   remove: (id: string) => void
   run: (skill: Skill, steps: Step[]) => void
   notify: (s: string) => void
-  teach: () => void
+  teach: (fuseInto?: Skill) => void
 }
+
 export function Studio({ bundle, skills, draft, setDraft, save, remove, run, notify, teach }: Props) {
   const [open, setOpen] = useState<Skill>()
   const [values, setValues] = useState<Record<string, string>>({})
+  const [showTech, setShowTech] = useState<Record<string, boolean>>({})
+
   function execute(s: Skill) {
     if (!s.approved) return
     const steps = s.versions.at(-1)!
@@ -115,19 +139,20 @@ export function Studio({ bundle, skills, draft, setDraft, save, remove, run, not
       notify(String(e))
     }
   }
+
   if (draft) return <Editor key={draft.id} {...{ draft, save, notify }} close={() => setDraft(undefined)} />
   return (
     <>
       {bundle && (
         <div className="row end">
-          <button onClick={teach}>
+          <button onClick={() => teach()}>
             <MousePointer2 />
             录制示范
           </button>
           <button
             className="primary"
             disabled={!bundle}
-            title={appLabel(bundle) || '请先选择并授权应用'}
+            title={bundle === '*' ? '全局可用' : appLabel(bundle)}
             onClick={() => setDraft(newSkill('新技能', [{ kind: 'click', x: 500, y: 500 }], bundle))}
           >
             <Plus />
@@ -139,78 +164,129 @@ export function Studio({ bundle, skills, draft, setDraft, save, remove, run, not
         <section className="empty">
           <BookOpen />
           <h3>暂无技能</h3>
-          <button className="primary" onClick={teach}>
+          <button className="primary" onClick={() => teach()}>
             <MousePointer2 />
             开始示范
           </button>
         </section>
       )}
-      {skills.map((s) => (
-        <section key={s.id} className="box stack">
-          <div className="row split">
-            <div className="row">
-              <h3 title={appLabel(s.bundle)}>{s.name}</h3>
-              {!s.approved && <span className="state">待审核</span>}
-            </div>
-            <div className="row">
-              <button
-                className="flat icon"
-                title="导出 SKILL.md"
-                onClick={() => exportCopy('skill', markdown(s)).catch((e) => notify(String(e)))}
-              >
-                <FileDown />
-              </button>
-              <button onClick={() => setDraft(s)}>
-                <SquarePen />
-                {s.approved ? '编辑' : '审核'}
-              </button>
-              {s.approved && (
-                <button className="primary" onClick={() => execute(s)}>
-                  <Play />
-                  {open === s ? '预览步骤' : '运行'}
+      {skills.map((s) => {
+        const semantic = ensureSemanticSteps(s, s.versions.length - 1, appLabel)
+        const apps = skillApplications(s)
+        const techOpen = !!showTech[s.id]
+        return (
+          <section key={s.id} className="box stack">
+            <div className="row split">
+              <div className="row">
+                <h3 title={s.bundle === '*' ? '全局可用' : appLabel(s.bundle)}>{s.name}</h3>
+                <span className="skill-badge">
+                  {s.bundle === '*'
+                    ? apps.length
+                      ? apps.map(appLabel).slice(0, 2).join(' · ')
+                      : '全局'
+                    : appLabel(s.bundle)}
+                </span>
+                {!s.approved && <span className="state">待审核</span>}
+              </div>
+              <div className="row">
+                <button
+                  className="flat icon"
+                  title="导出 SKILL.md"
+                  onClick={() => exportCopy('skill', markdown(s)).catch((e) => notify(String(e)))}
+                >
+                  <FileDown />
                 </button>
-              )}
-              <button
-                className="danger-ghost"
-                title="删除技能"
-                aria-label="删除技能"
-                onClick={() => remove(s.id)}
-              >
-                <Trash2 />
-              </button>
+                <button className="flat" title="通过新示范更新此技能" onClick={() => teach(s)}>
+                  <Sparkles />
+                  补充示范
+                </button>
+                <button onClick={() => setDraft(s)}>
+                  <SquarePen />
+                  {s.approved ? '编辑' : '审核'}
+                </button>
+                {s.approved && (
+                  <button className="primary" onClick={() => execute(s)}>
+                    <Play />
+                    {open === s ? '预览步骤' : '运行'}
+                  </button>
+                )}
+                <button
+                  className="danger-ghost"
+                  title="删除技能"
+                  aria-label="删除技能"
+                  onClick={() => remove(s.id)}
+                >
+                  <Trash2 />
+                </button>
+              </div>
             </div>
-          </div>
-          {s.note && <p>{s.note}</p>}
-          {s.versions.at(-1)!.map((step, i) => (
-            <div className="line" key={i}>
-              <b>{i + 1}</b>
-              {describe(step)}
-            </div>
-          ))}
-          {open === s &&
-            params(s.versions.at(-1)!).map((key) => (
-              <label key={key}>
-                {key}
-                <input
-                  placeholder="输入参数"
-                  value={values[key] || ''}
-                  onChange={(e) => setValues({ ...values, [key]: e.target.value })}
-                />
-              </label>
+            {s.note && <p>{s.note}</p>}
+            {semantic.map((item, i) => (
+              <div className="line" key={item.id || i}>
+                <b>{i + 1}</b>
+                <span className="grow">{item.intent}</span>
+                {techOpen && <span className="step-tech">{stepTechnicalSummary(item.step, item.target)}</span>}
+              </div>
             ))}
-        </section>
-      ))}
+            <div className="row split">
+              <button
+                className="quiet-link"
+                onClick={() => setShowTech((cur) => ({ ...cur, [s.id]: !cur[s.id] }))}
+              >
+                {techOpen ? '隐藏技术细节' : '查看技术细节'}
+              </button>
+              {s.versions.length > 1 && <span className="step-tech">已保存 {s.versions.length} 次修改</span>}
+            </div>
+            {open === s &&
+              params(s.versions.at(-1)!).map((key) => (
+                <label key={key}>
+                  {key}
+                  <input
+                    placeholder="输入参数"
+                    value={values[key] || ''}
+                    onChange={(e) => setValues({ ...values, [key]: e.target.value })}
+                  />
+                </label>
+              ))}
+          </section>
+        )
+      })}
     </>
   )
 }
-export const newSkill = (name: string, steps: Step[], bundle: string, note = ''): Skill => ({
-  name,
-  bundle,
-  versions: [steps],
-  id: uid(),
-  note,
-  approved: false,
-})
+
+export const newSkill = (
+  name: string,
+  steps: Step[],
+  bundle: string,
+  note = '',
+  semanticSteps?: SemanticStep[],
+): Skill => {
+  const apps = skillApplications({ id: '', name, bundle, note, versions: [steps], approved: false }, steps)
+  const resolvedSemantic: SemanticStep[] =
+    semanticSteps && semanticSteps.length === steps.length
+      ? semanticSteps
+      : steps.map((step, idx) => ({
+          id: `step-${idx + 1}`,
+          intent: describeSemanticStep(step, undefined, appLabel),
+          step,
+          confidence: step.kind === 'button' || step.kind === 'switch' ? 'high' : 'medium',
+          status: 'kept',
+        }))
+  return {
+    name,
+    bundle,
+    versions: [steps],
+    id: uid(),
+    note,
+    approved: false,
+    schemaVersion: 2,
+    scope: bundle === '*' ? 'global' : 'window',
+    applications: apps,
+    semanticSteps: resolvedSemantic,
+  }
+}
+
 function Editor({
   draft,
   save,
@@ -222,27 +298,73 @@ function Editor({
   notify: (s: string) => void
   close: () => void
 }) {
-  const [name, setName] = useState(draft.name),
-    [note, setNote] = useState(draft.note)
-  const [steps, setSteps] = useState(draft.versions.at(-1)!)
-  function change(i: number, patch: Step) {
-    setSteps(steps.map((s, j) => (i === j ? patch : s)))
+  const [name, setName] = useState(draft.name)
+  const [note, setNote] = useState(draft.note)
+  const [items, setItems] = useState<SemanticStep[]>(() =>
+    ensureSemanticSteps(draft, draft.versions.length - 1, appLabel),
+  )
+
+  const candidates = detectParamCandidates(items.map((x) => x.step))
+
+  function updateStep(i: number, next: Step) {
+    setItems((cur) =>
+      cur.map((item, j) => {
+        if (i !== j) return item
+        return {
+          ...item,
+          step: next,
+          intent: item.manualDescription ? item.intent : describeSemanticStep(next, item.target, appLabel),
+        }
+      }),
+    )
   }
+
+  function updateIntent(i: number, intent: string) {
+    setItems((cur) =>
+      cur.map((item, j) => (i === j ? { ...item, intent, manualDescription: true } : item)),
+    )
+  }
+
   function move(i: number, d: number) {
-    const copy = steps.slice()
-    copy.splice(i + d, 0, ...copy.splice(i, 1))
-    setSteps(copy)
+    setItems((cur) => {
+      const copy = cur.slice()
+      copy.splice(i + d, 0, ...copy.splice(i, 1))
+      return copy
+    })
   }
+
   function commit(approved: boolean) {
     try {
-      const clean = validate(steps, true)
+      const activeItems = items.filter((item) => !item.disabled)
+      if (!activeItems.length) throw Error('至少保留 1 个启用步骤')
+      const clean = validate(
+        activeItems.map((x) => x.step),
+        true,
+      )
       const same = JSON.stringify(clean) === JSON.stringify(draft.versions.at(-1))
       const versions = (same ? draft.versions : [...draft.versions, clean]).slice(-30)
-      save({ ...draft, name: checkText(name), versions, note, approved })
+      const semanticSteps: SemanticStep[] = activeItems.map((item, idx) => ({
+        ...item,
+        step: clean[idx],
+        intent: item.intent.trim() ? checkText(item.intent, 120) : describeSemanticStep(clean[idx], item.target, appLabel),
+        status: 'kept',
+      }))
+      const applications = skillApplications({ ...draft, versions }, clean)
+      save({
+        ...draft,
+        schemaVersion: 2,
+        name: checkText(name),
+        versions,
+        note,
+        approved,
+        applications,
+        semanticSteps,
+      })
     } catch (e) {
       notify(String(e))
     }
   }
+
   return (
     <div className="stack">
       <div className="row split">
@@ -252,7 +374,10 @@ function Editor({
             <select
               aria-label="修改记录"
               defaultValue={draft.versions.length - 1}
-              onChange={(e) => setSteps(draft.versions[Number(e.target.value)])}
+              onChange={(e) => {
+                const idx = Number(e.target.value)
+                setItems(ensureSemanticSteps(draft, idx, appLabel))
+              }}
             >
               {draft.versions.map((_, i) => (
                 <option key={i} value={i}>
@@ -278,41 +403,90 @@ function Editor({
           <input maxLength={500} value={note} placeholder="可选" onChange={(e) => setNote(e.target.value)} />
         </label>
         <div className="row">
-          目标应用<span>{appLabel(draft.bundle)}</span>
+          目标应用<span>{draft.bundle === '*' ? '全局可用' : appLabel(draft.bundle)}</span>
         </div>
       </section>
-      {steps.map((s, i) => (
-        <section key={i} className="box stack">
-          <div className="row split">
-            <h3>步骤 {i + 1}</h3>
-            <div className="row">
-              <button className="flat icon" title="上移" disabled={!i} onClick={() => move(i, -1)}>
-                <ChevronUp />
-              </button>
-              <button
-                className="flat icon"
-                title="下移"
-                disabled={i === steps.length - 1}
-                onClick={() => move(i, 1)}
-              >
-                <ChevronDown />
-              </button>
-              <button
-                className="danger-ghost"
-                title="移除步骤"
-                disabled={steps.length === 1}
-                onClick={() => setSteps(steps.filter((_, j) => i !== j))}
-              >
-                <Trash2 />
-              </button>
+      {items.map((item, i) => {
+        const paramHint = candidates.find((c) => c.stepIndex === i)
+        return (
+          <section key={item.id || i} className={'box stack' + (item.disabled ? ' step-muted' : '')}>
+            <div className="row split">
+              <div className="row">
+                <h3>步骤 {i + 1}</h3>
+                {item.status === 'suspect' && <span className="state">需复核</span>}
+                {item.disabled && <span className="skill-badge">已跳过</span>}
+              </div>
+              <div className="row">
+                <button
+                  className="flat"
+                  onClick={() =>
+                    setItems((cur) =>
+                      cur.map((x, j) => (i === j ? { ...x, disabled: !x.disabled } : x)),
+                    )
+                  }
+                >
+                  {item.disabled ? '启用' : '跳过'}
+                </button>
+                <button className="flat icon" title="上移" disabled={!i} onClick={() => move(i, -1)}>
+                  <ChevronUp />
+                </button>
+                <button
+                  className="flat icon"
+                  title="下移"
+                  disabled={i === items.length - 1}
+                  onClick={() => move(i, 1)}
+                >
+                  <ChevronDown />
+                </button>
+                <button
+                  className="danger-ghost"
+                  title="移除步骤"
+                  disabled={items.length === 1}
+                  onClick={() => setItems(items.filter((_, j) => i !== j))}
+                >
+                  <Trash2 />
+                </button>
+              </div>
             </div>
-          </div>
-          <StepFields s={s} change={(next) => change(i, next)} />
-        </section>
-      ))}
+            <input
+              aria-label={`步骤 ${i + 1} 说明`}
+              maxLength={120}
+              placeholder="用自然语言描述这一步做什么"
+              value={item.intent}
+              onChange={(e) => updateIntent(i, e.target.value)}
+            />
+            {item.reason && <p className="step-tech">{item.reason}</p>}
+            <StepFields s={item.step} change={(next) => updateStep(i, next)} />
+            {paramHint && (
+              <div className="row">
+                <button
+                  type="button"
+                  className="quiet-link"
+                  onClick={() =>
+                    updateStep(i, { kind: 'type', text: `{{${paramHint.suggestedName}}}` })
+                  }
+                >
+                  转为参数 {`{{${paramHint.suggestedName}}}`}
+                </button>
+              </div>
+            )}
+          </section>
+        )
+      })}
       <button
-        disabled={steps.length >= 20}
-        onClick={() => setSteps([...steps, { kind: 'click', x: 500, y: 500 }])}
+        disabled={items.length >= 20}
+        onClick={() =>
+          setItems([
+            ...items,
+            {
+              id: uid(),
+              intent: '点击界面位置',
+              step: { kind: 'click', x: 500, y: 500 },
+              confidence: 'medium',
+              status: 'kept',
+            },
+          ])
+        }
       >
         <Plus />
         添加步骤

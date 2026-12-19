@@ -152,6 +152,33 @@ pub fn live_control(
         signal(app, true, false, Some(id));
         return Ok(Value::Null);
     }
+    if op == "pause_for_input" {
+        let mut gate = LIVE.lock().unwrap();
+        if gate.ticket != Some(id) {
+            return Err("任务已结束".into());
+        }
+        if !gate.held {
+            gate.held = true;
+            gate.keyboard = false;
+            gate.ready = false;
+            GENERATION.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(gate);
+        desktop::clear_highlight(app.clone());
+        return Ok(json!({"paused": true}));
+    }
+    if op == "resume_from_input" {
+        let mut gate = LIVE.lock().unwrap();
+        if gate.ticket != Some(id) {
+            return Err("任务已结束".into());
+        }
+        gate.held = false;
+        gate.ready = false;
+        gate.resumed = true;
+        let next = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        gate.ticket = Some(next);
+        return Ok(json!({"ticket": next}));
+    }
     // Never block the UI thread behind a long DSH operation.
     let Ok(session) = state.connection.try_lock() else {
         if op == "ready" {
@@ -216,5 +243,22 @@ mod tests {
         g.ticket = Some(10);
         assert!(!g.accepts(Some(8)));
         assert!(g.accepts(Some(10)));
+    }
+
+    #[test]
+    fn pause_for_input_blocks_old_ticket_until_resumed_with_new_ticket() {
+        let mut g = Gate {
+            ticket: Some(12),
+            ..Default::default()
+        };
+        assert!(g.accepts(Some(12)));
+        g.held = true;
+        assert!(!g.accepts(Some(12)));
+        g.held = false;
+        g.resumed = true;
+        g.ticket = Some(13);
+        assert!(!g.accepts(Some(12)));
+        assert!(g.accepts(Some(13)));
+        assert!(g.resumed);
     }
 }

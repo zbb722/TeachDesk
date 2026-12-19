@@ -40,6 +40,7 @@ struct Store {
     observation: Mutex<Option<CachedObservation>>,
     key: Mutex<String>,
     saved_bounds: Mutex<Option<SavedBounds>>,
+    hud_pos: Mutex<Option<(i32, i32)>>,
 }
 fn main_only(window: &WebviewWindow) -> Res<()> {
     if window.label() != "main" {
@@ -48,14 +49,21 @@ fn main_only(window: &WebviewWindow) -> Res<()> {
     Ok(())
 }
 #[tauri::command]
-fn set_compact_mode(window: WebviewWindow, state: State<Store>, compact: bool) -> Res<()> {
+fn set_compact_mode(
+    window: WebviewWindow,
+    state: State<Store>,
+    compact: bool,
+    height: Option<f64>,
+    focus: Option<bool>,
+) -> Res<()> {
     main_only(&window)?;
     if window.is_fullscreen().unwrap_or(false) {
         return Ok(());
     }
     let mut saved = state.saved_bounds.lock().unwrap();
     if compact {
-        if saved.is_none() {
+        let entering = saved.is_none();
+        if entering {
             let maximized = window.is_maximized().unwrap_or(false);
             if maximized {
                 let _ = window.unmaximize();
@@ -68,9 +76,9 @@ fn set_compact_mode(window: WebviewWindow, state: State<Store>, compact: bool) -
                 });
             }
         }
-        let _ = window.set_min_size(Some(tauri::LogicalSize::new(320.0, 124.0)));
-        let compact_w = 380.0_f64;
-        let compact_h = 156.0_f64;
+        let compact_w = 396.0_f64;
+        let compact_h = height.unwrap_or(156.0).clamp(88.0, 320.0);
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(340.0, 84.0)));
         let _ = window.set_size(tauri::LogicalSize::new(compact_w, compact_h));
         if let Ok(Some(mon)) = window.current_monitor() {
             let scale = mon.scale_factor();
@@ -78,15 +86,37 @@ fn set_compact_mode(window: WebviewWindow, state: State<Store>, compact: bool) -
             let margin = (20.0 * scale) as i32;
             let phys_w = (compact_w * scale) as i32;
             let phys_h = (compact_h * scale) as i32;
-            let x = area.position.x + area.size.width as i32 - phys_w - margin;
-            let y = area.position.y + area.size.height as i32 - phys_h - margin;
+            let max_x = (area.position.x + area.size.width as i32 - phys_w).max(area.position.x);
+            let max_y = (area.position.y + area.size.height as i32 - phys_h).max(area.position.y);
+            let saved_hud = *state.hud_pos.lock().unwrap();
+            let (tx, ty) = if let Some((hx, hy)) = saved_hud {
+                (hx.clamp(area.position.x, max_x), hy.clamp(area.position.y, max_y))
+            } else if !entering {
+                if let Ok(cur) = window.outer_position() {
+                    (cur.x.clamp(area.position.x, max_x), cur.y.clamp(area.position.y, max_y))
+                } else {
+                    (max_x - margin, max_y - margin)
+                }
+            } else {
+                (max_x - margin, max_y - margin)
+            };
             let _ = window.set_position(tauri::PhysicalPosition::new(
-                x.max(area.position.x),
-                y.max(area.position.y),
+                tx.clamp(area.position.x, max_x),
+                ty.clamp(area.position.y, max_y),
             ));
         }
         let _ = window.set_always_on_top(true);
+        if focus == Some(true) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
     } else {
+        if saved.is_some() {
+            if let Ok(pos) = window.outer_position() {
+                *state.hud_pos.lock().unwrap() = Some((pos.x, pos.y));
+            }
+        }
         let _ = window.set_always_on_top(false);
         let _ = window.set_min_size(Some(tauri::LogicalSize::new(850.0, 600.0)));
         if let Some(b) = saved.take() {
@@ -266,12 +296,13 @@ fn cancel(app: tauri::AppHandle, state: State<Store>) {
 }
 #[tauri::command]
 fn show_quick(app: tauri::AppHandle) -> Res<()> {
-    let win = app
-        .get_webview_window("quick")
-        .ok_or("快速输入窗口不可用")?;
-    win.show().map_err(|e| e.to_string())?;
-    win.set_focus().map_err(|e| e.to_string())?;
-    win.emit("focus-input", ()).map_err(|e| e.to_string())
+    let main = app
+        .get_webview_window("main")
+        .ok_or("主窗口不可用")?;
+    let _ = main.unminimize();
+    let _ = main.show();
+    let _ = main.set_focus();
+    main.emit("hud-toggle", ()).map_err(|e| e.to_string())
 }
 fn main() {
     let modifier = if cfg!(windows) {
@@ -327,6 +358,7 @@ fn main() {
                 connection: Mutex::new(None),
                 observation: Mutex::new(None),
                 saved_bounds: Mutex::new(None),
+                hud_pos: Mutex::new(None),
             });
             let quick_win =
                 WebviewWindowBuilder::new(app, "quick", WebviewUrl::App("index.html".into()))
@@ -400,6 +432,7 @@ mod tests {
             connection: Mutex::new(None),
             key: Mutex::new(String::new()),
             saved_bounds: Mutex::new(None),
+            hud_pos: Mutex::new(None),
             observation: Mutex::new(Some(CachedObservation {
                 id: "frame".into(),
                 project: "p1".into(),

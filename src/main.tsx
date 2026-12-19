@@ -36,6 +36,8 @@ import {
   Minimize2,
   MessageSquare,
   AlertCircle,
+  MessageSquarePlus,
+  RotateCcw,
 } from 'lucide-react'
 import {
   uid,
@@ -62,15 +64,39 @@ import {
 } from './core'
 import { Studio, StepFields, newSkill } from './Studio'
 import * as api from './bridge'
-import { feedback, gestures, type PointerSample, makeExperience, readPlan, recall, settle, type Correction, type Feedback } from './experience.ts'
+import {
+  feedback,
+  gestures,
+  type PointerSample,
+  makeExperience,
+  readPlan,
+  recall,
+  settle,
+  type Correction,
+  type Feedback,
+} from './experience.ts'
 import { Experiences } from './Experiences'
+import {
+  cleanRecording,
+  describeSemanticStep,
+  fuseDemoIntoSkill,
+  type CleanedRecording,
+  type RawRecordedEvent,
+  type SemanticStep,
+} from './skill.ts'
+import { formatUserError, resolveSkillLaunchPlan } from './runtime.ts'
 import { startPerf } from './perf'
 import './style.css'
 
 type Permissions = { accessibility: boolean; screenRecording: boolean }
 type ThemeMode = 'system' | 'light' | 'dark'
 type ReadyCheck = { ready?: boolean; surfaceChanged?: boolean; foreground?: boolean }
-type DispatchResult = { dispatched?: boolean | null; surfaceChanged?: boolean; outcomeUnknown?: boolean; target?: Target | null }
+type DispatchResult = {
+  dispatched?: boolean | null
+  surfaceChanged?: boolean
+  outcomeUnknown?: boolean
+  target?: Target | null
+}
 type SurfaceChange = 'not_dispatched' | 'unknown' | 'batch_interrupted'
 type Job = {
   title: string
@@ -92,8 +118,9 @@ type LiveRun = {
   release?: () => void
   keyboard?: boolean
   correction?: Correction
-  lastDemo?: {bundle:string; afterStep:number; events:Correction["events"]}
+  lastDemo?: { bundle: string; afterStep: number; events: Correction['events'] }
 }
+type ScopePrompt = { skill: Skill; steps: Step[]; requiredApp: string }
 type Status = Awaited<ReturnType<typeof api.load>>
 const isMacNative = api.native && !api.windowsHost
 
@@ -103,10 +130,11 @@ function readTheme(): ThemeMode {
 }
 
 function applyTheme(mode: ThemeMode) {
-  const dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+  const dark =
+    mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
 }
-const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const msg = (e: unknown) => formatUserError(e)
 const fatalSessionError = (text: string) =>
   /超时|连接中断|MCP 请求失败|重新连接|目标窗口已关闭/.test(text)
 
@@ -205,6 +233,7 @@ function App({ status }: { status: Status }) {
   const [winPop, setWinPop] = useState(false)
   const [plusPop, setPlusPop] = useState(false)
   const [menu, setMenu] = useState(false)
+  const [scopePrompt, setScopePrompt] = useState<ScopePrompt>()
   const [showPreview, setShowPreviewState] = useState(false)
   const showPreviewRef = useRef(false)
   const setShowPreview = (next: boolean | ((v: boolean) => boolean)) => {
@@ -231,6 +260,9 @@ function App({ status }: { status: Status }) {
   const [busy, setBusy] = useState(false)
   const [draft, setDraft] = useState<Skill>()
   const [demo, setDemo] = useState<Step[]>([])
+  const [cleanedDemo, setCleanedDemo] = useState<CleanedRecording>()
+  const [showRawDemo, setShowRawDemo] = useState(false)
+  const [fuseTarget, setFuseTarget] = useState<Skill>()
   const [hints, setHints] = useState<Record<number, { name: string; use: boolean }>>({})
   const snapshot = useRef<{ after: number; buttons: ButtonHint[] }>({ after: 0, buttons: [] })
   const [target, setTargetState] = useState<Target>()
@@ -273,6 +305,17 @@ function App({ status }: { status: Status }) {
   const [done, setDone] = useState('')
   const [activeRun, setActiveRun] = useState(false)
   const [miniDismissed, setMiniDismissed] = useState(false)
+  const [hudQuick, setHudQuick] = useState(false)
+  const [hudInput, setHudInput] = useState('')
+  const [supplementOpen, setSupplementOpen] = useState(false)
+  const [supplementText, setSupplementText] = useState('')
+  const revisionsRef = useRef<string[]>([])
+  const [revisionCount, setRevisionCount] = useState(0)
+  const [takeoverNote, setTakeoverNote] = useState('')
+  const takeoverNoteRef = useRef('')
+  const hudInputRef = useRef<HTMLInputElement>(null)
+  const supplementInputRef = useRef<HTMLInputElement>(null)
+
   const [threadId, setThreadId] = useState<string>()
   const threadIdRef = useRef<string | undefined>(undefined)
   const selectThread = (id?: string) => {
@@ -305,20 +348,40 @@ function App({ status }: { status: Status }) {
   const inProject = !p.standalone
   const allowed = !!target && p.allowed === target.bundle
   const canRecord = globalMode || allowed
+  // Global mode exposes all approved skills (both '*' and app-specific).
   const availableSkills = p.skills.filter(
-    (s) => s.approved && (s.bundle === '*' || s.bundle === target?.bundle),
+    (s) => s.approved && (globalMode || s.bundle === '*' || s.bundle === target?.bundle),
   )
   const selectedSkill = availableSkills.find((s) => s.id === skillRef)
-  const locked = !!job || busy || recording
+  const locked = !!job || busy || recording || supplementOpen
   const frozen = locked || !!draft || !!demo.length
-  const canMini = !!job || recording || (activeRun && busy)
-  const shouldCompact = api.native && !miniDismissed && canMini
+  const canMini = !!job || recording || (activeRun && busy) || supplementOpen
+  const shouldCompact = api.native && !miniDismissed && (canMini || hudQuick)
+  const hudHeight =
+    hudQuick && !canMini
+      ? done
+        ? 156
+        : 108
+      : supplementOpen || teaching === 'latched'
+        ? 222
+        : 162
 
   useEffect(() => {
-    void api.setCompactMode(shouldCompact)
-  }, [shouldCompact])
+    void api.setCompactMode(shouldCompact, {
+      height: hudHeight,
+      focus: (hudQuick && !canMini) || supplementOpen,
+    })
+  }, [shouldCompact, hudHeight, hudQuick, canMini, supplementOpen])
 
-  const showingTarget = !job?.paused && (!!job || activeRun)
+  useEffect(() => {
+    if (hudQuick && !canMini) setTimeout(() => hudInputRef.current?.focus(), 40)
+  }, [hudQuick, canMini])
+
+  useEffect(() => {
+    if (supplementOpen) setTimeout(() => supplementInputRef.current?.focus(), 40)
+  }, [supplementOpen])
+
+  const showingTarget = !job?.paused && !supplementOpen && (!!job || activeRun)
   useEffect(() => {
     if (api.native) void api.setHighlight(showingTarget).catch(() => {})
   }, [showingTarget])
@@ -326,15 +389,15 @@ function App({ status }: { status: Status }) {
   // On-demand preview hydration when user toggles "查看窗口预览" on for a zero-copy observation.
   useEffect(() => {
     if (!showPreview || !frame?.observationId || frame.data) return
-    let live = true
+    let active = true
     api
       .previewObservation(frame.observationId, p.id)
       .then((hydrated) => {
-        if (live) setFrame(hydrated)
+        if (active) setFrame(hydrated)
       })
       .catch(() => {})
     return () => {
-      live = false
+      active = false
     }
   }, [showPreview, frame?.observationId, frame?.data, p.id])
 
@@ -440,29 +503,98 @@ function App({ status }: { status: Status }) {
   }
 
   useEffect(() => {
-    let live = true
+    let active = true
     setSaved('保存中…')
     api
       .save(ws, busy ? 400 : 0)
       .then(() => {
-        if (live) setSaved('本地已保存')
+        if (active) setSaved('本地已保存')
       })
       .catch((e) => {
-        if (live) {
+        if (active) {
           setSaved('保存失败')
           notify(msg(e))
         }
       })
     return () => {
-      live = false
+      active = false
     }
   }, [ws, busy])
 
-  const callbacks = useRef({ signal: (_e: LiveSignal) => {}, stop: () => {}, quick: (_s: string) => {} })
+  async function openSupplement() {
+    const active = live.current
+    if (!active || !runMeta.current.active || supplementOpen) return
+    setMiniDismissed(false)
+    setSupplementOpen(true)
+    setSupplementText('')
+    setJob(undefined)
+    seq.current++
+    setBusy(false)
+    setWaiting('已暂停，等待补充要求')
+    try {
+      await api.liveControl('pause_for_input', active.ticket)
+    } catch (e) {
+      notify(msg(e))
+    }
+  }
+
+  async function resumeAfterSupplement(extra?: string) {
+    const active = live.current
+    setSupplementOpen(false)
+    setSupplementText('')
+    if (!active || !runMeta.current.active) return
+    if (extra?.trim()) {
+      revisionsRef.current = [...revisionsRef.current, extra.trim()].slice(-6)
+      setRevisionCount(revisionsRef.current.length)
+      patch({}, '补充要求', extra.trim())
+    }
+    setActiveRun(true)
+    void work('应用补充要求', async (token) => {
+      const resumed = await api.liveControl<{ ticket: number }>('resume_from_input', active.ticket)
+      if (token !== seq.current) {
+        void api.liveControl('disarm', resumed.ticket)
+        return
+      }
+      active.ticket = resumed.ticket
+      active.surfaceRetries = 0
+      active.using = undefined
+      setWaiting('正在重新观察窗口…')
+      const shot = await observe(token)
+      const meta = runMeta.current
+      await think(token, meta.task, meta.steps, shot, active.continuous)
+    })
+  }
+
+  function handleHudToggle() {
+    if (runMeta.current.active && live.current) {
+      void openSupplement()
+      return
+    }
+    if (locked || demo.length || draft || menu) {
+      setMiniDismissed(false)
+      return
+    }
+    setMiniDismissed(false)
+    setHudQuick(true)
+    setDone('')
+    setTimeout(() => hudInputRef.current?.focus(), 40)
+  }
+
+  const callbacks = useRef({
+    signal: (_e: LiveSignal) => {},
+    stop: () => {},
+    quick: (_s: string) => {},
+    hudToggle: () => {},
+  })
   callbacks.current = {
     signal: liveSignal,
     stop: () => cancel(),
+    hudToggle: handleHudToggle,
     quick: (s) => {
+      if (runMeta.current.active && live.current) {
+        void openSupplement().then(() => setSupplementText(s))
+        return
+      }
       if (locked || demo.length || draft || menu) {
         notify('请先结束当前操作')
         return
@@ -478,21 +610,37 @@ function App({ status }: { status: Status }) {
 
   useEffect(() => {
     const liveEvents = api.on<LiveSignal>('live-teach', (signal) => callbacks.current.signal(signal))
-    const a = api.on('stop', () => callbacks.current.stop()),
-      b = api.on<string>('quick-task', (s) => callbacks.current.quick(s))
+    const a = api.on('stop', () => callbacks.current.stop())
+    const b = api.on<string>('quick-task', (s) => callbacks.current.quick(s))
+    const c = api.on('hud-toggle', () => callbacks.current.hudToggle())
     function escape(e: KeyboardEvent) {
-      if (
-        e.key === 'Escape' ||
-        ((api.windowsHost ? e.ctrlKey : e.metaKey) && e.shiftKey && e.code === 'KeyK')
-      ) {
+      if (e.key === 'Escape') {
+        if (supplementOpen) {
+          e.preventDefault()
+          void resumeAfterSupplement()
+          return
+        }
+        if (hudQuick && !canMini) {
+          e.preventDefault()
+          setHudQuick(false)
+          return
+        }
         setWinPop(false)
         setPlusPop(false)
         setDrawer(false)
+        setScopePrompt(undefined)
+        callbacks.current.stop()
+      }
+      if ((api.windowsHost ? e.ctrlKey : e.metaKey) && e.shiftKey && e.code === 'KeyK') {
+        setWinPop(false)
+        setPlusPop(false)
+        setDrawer(false)
+        setScopePrompt(undefined)
         callbacks.current.stop()
       }
       if (api.native && (api.windowsHost ? e.ctrlKey : e.metaKey) && e.shiftKey && e.code === 'KeyJ') {
         e.preventDefault()
-        void api.showQuick()
+        callbacks.current.hudToggle()
       }
     }
     window.addEventListener('keydown', escape)
@@ -500,9 +648,10 @@ function App({ status }: { status: Status }) {
       liveEvents?.()
       a?.()
       b?.()
+      c?.()
       window.removeEventListener('keydown', escape)
     }
-  }, [])
+  }, [supplementOpen, hudQuick, canMini])
 
   function endLive() {
     const active = live.current
@@ -511,6 +660,12 @@ function App({ status }: { status: Status }) {
     if (active) void api.liveControl('disarm', active.ticket).catch(() => {})
     setArmed(undefined)
     setTeaching(undefined)
+    setSupplementOpen(false)
+    setSupplementText('')
+    revisionsRef.current = []
+    setRevisionCount(0)
+    setTakeoverNote('')
+    takeoverNoteRef.current = ''
   }
 
   function liveSignal(event: LiveSignal) {
@@ -521,49 +676,70 @@ function App({ status }: { status: Status }) {
       return
     }
     if (active.release) return
-    const released = new Promise<void>(resolve => { active.release = resolve })
+    const released = new Promise<void>((resolve) => {
+      active.release = resolve
+    })
     active.keyboard = event.keyboard
+    setSupplementOpen(false)
     setJob(undefined)
     setActiveRun(true)
     setTeaching('waiting')
-    void work('正在交接', async token => {
-      type Ready = { pending?: boolean; target?: Target; recording: boolean }
-      let ready: Ready
-      do {
-        ready = await api.liveControl<Ready>('ready', active.ticket)
+    setTakeoverNote('')
+    takeoverNoteRef.current = ''
+    void work(
+      '正在交接',
+      async (token) => {
+        type Ready = { pending?: boolean; target?: Target; recording: boolean }
+        let ready: Ready
+        do {
+          ready = await api.liveControl<Ready>('ready', active.ticket)
+          if (token !== seq.current) return
+          if (ready.pending) await new Promise((resolve) => setTimeout(resolve, 30))
+          if (token !== seq.current) return
+        } while (ready.pending)
+        setTarget(ready.target ?? undefined)
+        setTeaching(event.keyboard ? 'held' : 'latched')
+        setWaiting(ready.recording ? '你正在操作' : '已暂停，仅重新观察')
+        await released
         if (token !== seq.current) return
-        if (ready.pending) await new Promise(resolve => setTimeout(resolve, 30))
-        if (token !== seq.current) return
-      } while (ready.pending)
-      setTarget(ready.target ?? undefined)
-      setTeaching(event.keyboard ? 'held' : 'latched')
-      setWaiting(ready.recording ? '你正在操作' : '已暂停，仅重新观察')
-      await released
-      if (token !== seq.current) return
-      setTeaching('waiting')
-      const result = await api.liveControl<{ticket:number;steps:PointerSample[]}>('finish', active.ticket)
-      if (token !== seq.current) {
-        void api.liveControl('disarm',result.ticket)
-        return
-      }
-      active.ticket = result.ticket
-      active.surfaceRetries = 0
-      active.release = undefined
-      const events = gestures(result.steps)
-      if (events.length && active.using) active.feedback.corrected.add(active.using)
-      active.using = undefined
-      active.correction = {
-        events,
-        interrupted: active.interrupted,
-        learn: !!p.learning && ready.recording && result.steps.length < 40 && events.length > 0 && events.length < 20,
-      }
-      active.interrupted = undefined
-      setTeaching(undefined)
-      setWaiting('正在观察窗口…')
-      const shot = await observe(token)
-      const meta = runMeta.current
-      await think(token, meta.task, meta.steps, shot, active.continuous)
-    }, true)
+        setTeaching('waiting')
+        const result = await api.liveControl<{ ticket: number; steps: PointerSample[] }>(
+          'finish',
+          active.ticket,
+        )
+        if (token !== seq.current) {
+          void api.liveControl('disarm', result.ticket)
+          return
+        }
+        active.ticket = result.ticket
+        active.surfaceRetries = 0
+        active.release = undefined
+        const events = gestures(result.steps)
+        if (events.length && active.using) active.feedback.corrected.add(active.using)
+        active.using = undefined
+        const userNote = takeoverNoteRef.current.trim().slice(0, 140)
+        active.correction = {
+          events,
+          interrupted: active.interrupted,
+          ...(userNote ? { note: userNote } : {}),
+          learn:
+            !!p.learning &&
+            ready.recording &&
+            result.steps.length < 40 &&
+            events.length > 0 &&
+            events.length < 20,
+        }
+        active.interrupted = undefined
+        setTakeoverNote('')
+        takeoverNoteRef.current = ''
+        setTeaching(undefined)
+        setWaiting('正在观察窗口…')
+        const shot = await observe(token)
+        const meta = runMeta.current
+        await think(token, meta.task, meta.steps, shot, active.continuous)
+      },
+      true,
+    )
   }
 
   function disconnect() {
@@ -578,8 +754,13 @@ function App({ status }: { status: Status }) {
 
   function cancel() {
     setMenu(false)
+    setScopePrompt(undefined)
     setActiveRun(false)
     setMiniDismissed(false)
+    setSupplementOpen(false)
+    setSupplementText('')
+    revisionsRef.current = []
+    setRevisionCount(0)
     seq.current++
     if (runMeta.current.active) {
       recordTurn(runMeta.current.task, runMeta.current.steps, 'stopped', '已手动停止')
@@ -602,6 +783,9 @@ function App({ status }: { status: Status }) {
   function clearDemo() {
     setAdding(false)
     setDemo([])
+    setCleanedDemo(undefined)
+    setShowRawDemo(false)
+    setFuseTarget(undefined)
     setHints({})
     snapshot.current = { after: 0, buttons: [] }
     annotate('')
@@ -675,7 +859,8 @@ function App({ status }: { status: Status }) {
     } catch (e) {
       if (token === seq.current) {
         const text = msg(e)
-        if (text === 'LIVE_INTERRUPTED' && live.current && !takeover) return
+        if ((e instanceof Error ? e.message : String(e)) === 'LIVE_INTERRUPTED' && live.current && !takeover)
+          return
         if (runMeta.current.active) {
           recordTurn(runMeta.current.task, runMeta.current.steps, 'error', text)
           runMeta.current = { task: '', steps: [], active: false, failures: 0 }
@@ -702,12 +887,11 @@ function App({ status }: { status: Status }) {
     withImage = showPreviewRef.current,
   ) {
     const endPerf = startPerf('ui.observe')
-    const next = await api.desktop<Frame>(
-      'observe',
-      p.id,
-      isGlobal ? undefined : t,
-      {includeImage: withImage, highlight:runMeta.current.active, ticket:live.current?.ticket},
-    )
+    const next = await api.desktop<Frame>('observe', p.id, isGlobal ? undefined : t, {
+      includeImage: withImage,
+      highlight: runMeta.current.active,
+      ticket: live.current?.ticket,
+    })
     if (id !== seq.current) throw Error('已停止')
     endPerf({
       mime: next.mimeType,
@@ -786,7 +970,9 @@ function App({ status }: { status: Status }) {
     const active = live.current
     const uncertain = change === 'unknown'
     if (!previous.ai || !active)
-      throw Error(uncertain ? '上一步结果未确认，已停止回放，请核对窗口' : '界面已变化，已停止回放，请核对窗口')
+      throw Error(
+        uncertain ? '上一步结果未确认，已停止回放，请核对窗口' : '界面已变化，已停止回放，请核对窗口',
+      )
     active.using = undefined
     active.interrupted = undefined
     if (uncertain) active.continuous = false
@@ -816,7 +1002,7 @@ function App({ status }: { status: Status }) {
       'execute',
       p.id,
       globalMode ? undefined : targetRef.current,
-      {action:step, ticket:active?.ticket},
+      { action: step, ticket: active?.ticket },
     )
     endExec({ kind: step.kind, ai: currentJob.ai, remaining: remaining.length })
     if (token !== seq.current) {
@@ -824,8 +1010,7 @@ function App({ status }: { status: Status }) {
         runMeta.current.steps = [...currentJob.history, step]
       return
     }
-    if (res?.surfaceChanged && res.outcomeUnknown)
-      return replan(token, currentJob, continuous, 'unknown')
+    if (res?.surfaceChanged && res.outcomeUnknown) return replan(token, currentJob, continuous, 'unknown')
     if (res?.surfaceChanged && res.dispatched === false)
       return replan(token, currentJob, continuous, 'not_dispatched')
     if (res?.dispatched !== true) throw Error('操作未派发，已停止执行')
@@ -850,7 +1035,10 @@ function App({ status }: { status: Status }) {
     if (hasMore) {
       if (!targetRef.current) throw Error('目标窗口已断开，已停止执行')
       const check = await api.desktop<ReadyCheck>(
-        'check_ready', p.id, globalMode ? undefined : targetRef.current, {ticket:active?.ticket},
+        'check_ready',
+        p.id,
+        globalMode ? undefined : targetRef.current,
+        { ticket: active?.ticket },
       )
       if (token !== seq.current) return
       if (check?.ready !== true || check.foreground !== true)
@@ -907,7 +1095,8 @@ function App({ status }: { status: Status }) {
       return
     }
     setWaiting('正在判断下一步…')
-    const needWins = globalMode && (!history.length || !targetRef.current || history[history.length - 1]?.kind === 'switch')
+    const needWins =
+      globalMode && (!history.length || !targetRef.current || history[history.length - 1]?.kind === 'switch')
     const liveWins = needWins ? await api.windows().catch(() => choices) : globalMode ? choices : undefined
     if (token !== seq.current) return
     if (needWins && liveWins) setChoices(liveWins)
@@ -921,31 +1110,48 @@ function App({ status }: { status: Status }) {
     })
     const endPlan = startPerf('ui.plan')
     const active = live.current
-    const target = targetRef.current
+    const currentTarget = targetRef.current
     const correction = active?.correction
     const lastDemo = active?.lastDemo
-    const experiences = active ? recall(p, target, title, active.feedback) : []
-    const raw = await api.plan({
-      ...context(p, title, target, history, selectedSkill, {
-        globalMode, windows: liveWins, priorTurns, reasoningEffort, checkpoint,
-      }),
-      ...(experiences.length ? { experiences } : {}),
-      ...(surfaceChange ? { surfaceChange } : {}),
-      ...(correction ? { correction } : {}),
-      ...(!correction && lastDemo && lastDemo.bundle === target?.bundle
-        ? {lastCorrection: { afterStep:lastDemo.afterStep, events:lastDemo.events }} : {}),
-    }, shot, p.id, active?.ticket)
+    const revisions = revisionsRef.current
+    const recallQuery = revisions.length ? revisions[revisions.length - 1] : title
+    const experiences = active ? recall(p, currentTarget, recallQuery, active.feedback) : []
+    const raw = await api.plan(
+      {
+        ...context(p, title, currentTarget, history, selectedSkill, {
+          globalMode,
+          windows: liveWins,
+          priorTurns,
+          reasoningEffort,
+          checkpoint,
+          revisions,
+        }),
+        ...(experiences.length ? { experiences } : {}),
+        ...(surfaceChange ? { surfaceChange } : {}),
+        ...(correction ? { correction } : {}),
+        ...(!correction && lastDemo && lastDemo.bundle === currentTarget?.bundle
+          ? { lastCorrection: { afterStep: lastDemo.afterStep, events: lastDemo.events } }
+          : {}),
+      },
+      shot,
+      p.id,
+      active?.ticket,
+    )
     if (token !== seq.current) return
     const { response, lesson, usedExperience } = readPlan(raw)
     if (active) {
-      if (target && correction?.events.length)
-        active.lastDemo = {bundle:target.bundle, afterStep:history.length, events:correction.events}
-      if (target && correction?.learn) {
-        const learned = makeExperience(lesson, target, correction.events)
+      if (currentTarget && correction?.events.length)
+        active.lastDemo = {
+          bundle: currentTarget.bundle,
+          afterStep: history.length,
+          events: correction.events,
+        }
+      if (currentTarget && correction?.learn) {
+        const learned = makeExperience(lesson, currentTarget, correction.events)
         if (learned) active.feedback.candidates.push(learned)
       }
       active.correction = undefined
-      active.using = 'actions' in response ? experiences.find(e => e.id === usedExperience)?.id : undefined
+      active.using = 'actions' in response ? experiences.find((e) => e.id === usedExperience)?.id : undefined
       active.interrupted = 'actions' in response ? response.reason : undefined
     }
     endPlan({
@@ -977,9 +1183,62 @@ function App({ status }: { status: Status }) {
     }
   }
 
-  function start() {
-    const text = task.trim()
-    if (!text || locked) return
+  function runSkillUnified(s: Skill, steps: Step[], forceGlobal = false) {
+    const scope = forceGlobal || globalMode ? 'global' : 'window'
+    const launch = resolveSkillLaunchPlan(s, steps, {
+      scope,
+      target: forceGlobal ? undefined : targetRef.current,
+    })
+    if (launch.mode === 'blocked') {
+      throw Error(launch.reason || '无法运行此技能')
+    }
+    if (launch.mode === 'needs_scope_switch') {
+      setScopePrompt({
+        skill: s,
+        steps,
+        requiredApp: api.appLabel(launch.requiredApp || s.bundle),
+      })
+      return
+    }
+    if (forceGlobal && !globalMode) {
+      disconnect()
+      setTarget(undefined)
+      setGlobalMode(true)
+    }
+    if ((forceGlobal || globalMode) && !connected) {
+      void work('连接 DSH', async (token) => {
+        await api.desktop('connect_global', p.id)
+        if (seq.current !== token) return
+        setTarget(undefined)
+        setConnected(true)
+        queue(s.name, launch.steps, true)
+      })
+      return
+    }
+    if (!forceGlobal && !globalMode && !connected && target && allowed) {
+      void work('连接 DSH', async (token) => {
+        await api.desktop('connect', p.id, target)
+        if (seq.current !== token) return
+        setConnected(true)
+        queue(s.name, launch.steps, true)
+      })
+      return
+    }
+    queue(s.name, launch.steps)
+  }
+
+  function start(overrideText?: string) {
+    const text = (overrideText !== undefined ? overrideText : task).trim()
+    if (locked) return
+    if (!text && selectedSkill) {
+      try {
+        runSkillUnified(selectedSkill, selectedSkill.versions.at(-1)!)
+      } catch (e) {
+        notify(msg(e))
+      }
+      return
+    }
+    if (!text) return
     if (!globalMode && (!connected || !target)) {
       setWinPop(true)
       notify('请先在左上角选择并连接目标窗口')
@@ -994,6 +1253,8 @@ function App({ status }: { status: Status }) {
         notify('请先在设置中开启「允许读屏」')
         return
       }
+      revisionsRef.current = []
+      setRevisionCount(0)
       runMeta.current = { task: text, steps: [], active: true, failures: 0 }
       setActiveRun(true)
       setMiniDismissed(false)
@@ -1007,7 +1268,7 @@ function App({ status }: { status: Status }) {
         }
         const arm = await api.liveControl<{ ticket: number; registered: boolean }>('arm', undefined, liveKey)
         if (seq.current !== token) {
-          void api.liveControl('disarm',arm.ticket)
+          void api.liveControl('disarm', arm.ticket)
           return
         }
         live.current = { ticket: arm.ticket, continuous: autoRun, feedback: feedback() }
@@ -1063,14 +1324,18 @@ function App({ status }: { status: Status }) {
     }
   }
 
-  function receiveEvents(rows: Step[]) {
+  function receiveEvents(rawRows: RawRecordedEvent[], buttonsOverride?: ButtonHint[]) {
+    const cleaned = cleanRecording(rawRows, buttonsOverride ?? snapshot.current.buttons, api.appLabel)
+    const activeSteps = cleaned.steps.filter((s) => !s.disabled && s.status !== 'folded').map((s) => s.step)
     const { after, buttons } = snapshot.current
-    if (rows.length <= after) return false
-    const name = suggestButton(rows[after], buttons)
-    if (name) setHints((h) => ({ ...h, [after]: { name, use: false } }))
-    snapshot.current = { after: rows.length, buttons: [] }
-    setDemo(rows)
-    return true
+    if (activeSteps.length > after) {
+      const name = suggestButton(activeSteps[after], buttons)
+      if (name) setHints((h) => ({ ...h, [after]: { name, use: false } }))
+      snapshot.current = { after: activeSteps.length, buttons: [] }
+    }
+    setCleanedDemo(cleaned)
+    setDemo(activeSteps.slice(0, 20))
+    return activeSteps.length > after
   }
 
   function toggleRecord() {
@@ -1087,9 +1352,11 @@ function App({ status }: { status: Status }) {
         if (seq.current !== id) return
         snapshot.current = { after: 0, buttons }
         setHints({})
+        setCleanedDemo(undefined)
+        setShowRawDemo(false)
         setAdding(false)
       }
-      const events = await api.record(p.id, recTarget, recording ? 'stop' : 'start')
+      const events = (await api.record(p.id, recTarget, recording ? 'stop' : 'start')) as unknown as RawRecordedEvent[]
       if (seq.current !== id) return
       receiveEvents(events)
       if (recording && !events.length) notify('没有录到操作，可手动补充步骤')
@@ -1100,28 +1367,33 @@ function App({ status }: { status: Status }) {
 
   useEffect(() => {
     if (!recording || (!globalMode && !target) || busy) return
-    let live = true
+    let active = true
     const token = seq.current
     let timer = 0
     async function poll() {
       try {
-        const rows = await api.record(p.id, globalMode ? undefined : target!, 'poll')
-        if (!live || token !== seq.current) return
+        const rows = (await api.record(
+          p.id,
+          globalMode ? undefined : target!,
+          'poll',
+        )) as unknown as RawRecordedEvent[]
+        if (!active || token !== seq.current) return
         const changed = receiveEvents(rows)
-        if (rows.length >= 20) {
+        const nonUp = rows.filter((r) => r.kind !== 'up').length
+        if (nonUp >= 55) {
           setRecording(false)
           snapshot.current = { after: 0, buttons: [] }
-          notify('已记录 20 步，自动停止')
+          notify('已达到单次录制上限，自动停止')
           return
         }
         if (changed && connected && !globalMode) {
           const buttons = await scanButtons()
-          if (!live || token !== seq.current) return
-          snapshot.current = { after: rows.length, buttons }
+          if (!active || token !== seq.current) return
+          snapshot.current = { after: snapshot.current.after, buttons }
         }
         timer = window.setTimeout(poll, 350)
       } catch (e) {
-        if (live && token === seq.current) {
+        if (active && token === seq.current) {
           callbacks.current.stop()
           notify(msg(e))
         }
@@ -1129,10 +1401,26 @@ function App({ status }: { status: Status }) {
     }
     timer = window.setTimeout(poll, 350)
     return () => {
-      live = false
+      active = false
       clearTimeout(timer)
     }
   }, [recording, busy, target, globalMode, p.id, connected])
+
+  function restoreFoldedStep(stepId: string) {
+    if (!cleanedDemo) return
+    const nextSteps = cleanedDemo.steps.map((s) =>
+      s.id === stepId ? { ...s, disabled: false, status: 'kept' as const } : s,
+    )
+    const activeSteps = nextSteps.filter((s) => !s.disabled && s.status !== 'folded').map((s) => s.step)
+    setCleanedDemo({
+      ...cleanedDemo,
+      steps: nextSteps,
+      keptCount: activeSteps.length,
+      foldedCount: nextSteps.filter((s) => s.status === 'folded' || s.disabled).length,
+    })
+    setDemo(activeSteps.slice(0, 20))
+    notify('已恢复步骤')
+  }
 
   function finish() {
     if (!canRecord) return
@@ -1140,10 +1428,46 @@ function App({ status }: { status: Status }) {
       const chosen = demo.map((s, i) =>
         s.kind === 'click' && hints[i]?.use ? { kind: 'button', name: hints[i].name } : s,
       )
+      const validSteps = validate(chosen, true)
+      const activeSemantic: SemanticStep[] = validSteps.map((step, i) => {
+        const matched = cleanedDemo?.steps.filter((x) => !x.disabled && x.status !== 'folded')[i]
+        return {
+          id: matched?.id || `step-${i + 1}`,
+          intent: describeSemanticStep(step, matched?.target, api.appLabel),
+          step,
+          target: matched?.target,
+          confidence: step.kind === 'button' || step.kind === 'switch' ? 'high' : matched?.confidence ?? 'medium',
+          status: matched?.status === 'suspect' ? 'suspect' : 'kept',
+          reason: matched?.reason,
+        }
+      })
+
+      if (fuseTarget) {
+        const { skill: updated, summary } = fuseDemoIntoSkill(
+          fuseTarget,
+          validSteps,
+          activeSemantic,
+          api.appLabel,
+        )
+        const noteText = summary.parameterized.length
+          ? `已融合示范并生成参数 ${summary.parameterized.join('、')}，请审核启用`
+          : `已融合示范（第 ${summary.versionCount} 版），请审核启用`
+        patch(
+          { skills: [updated, ...p.skills.filter((x) => x.id !== updated.id)] },
+          '融合示范',
+          updated.name + ' · ' + noteText,
+        )
+        setDraft(updated)
+        clearDemo()
+        setPage(2)
+        notify(noteText)
+        return
+      }
+
       const title = globalMode ? '全局操作示范' : target!.name + ' 操作示范'
       const bundle = globalMode ? '*' : target!.bundle
-      const skill = newSkill(title, validate(chosen, true), bundle, note)
-      patch({ skills: [skill, ...p.skills] }, '示范教学', '已生成 ' + demo.length + ' 步草稿')
+      const skill = newSkill(title, validSteps, bundle, note, activeSemantic)
+      patch({ skills: [skill, ...p.skills] }, '示范教学', '已生成 ' + validSteps.length + ' 步草稿')
       setDraft(skill)
       clearDemo()
       setPage(2)
@@ -1157,42 +1481,141 @@ function App({ status }: { status: Status }) {
 
   const takeoverButton = armed && (
     <button
-      title={teaching ? '继续执行' : armed==='key' ? '按住 ' + liveKey + ' 临时接管，点击保持接管' : '点击保持接管'}
+      title={
+        teaching
+          ? '继续执行'
+          : armed === 'key'
+            ? '按住 ' + liveKey + ' 临时接管，点击保持接管'
+            : '点击保持接管'
+      }
       className={teaching ? 'takeover active' : 'takeover'}
       disabled={teaching === 'waiting'}
       onClick={() => {
         if (teaching) live.current?.release?.()
-        else void api.liveControl('press', live.current?.ticket).catch(e => notify(msg(e)))
+        else void api.liveControl('press', live.current?.ticket).catch((e) => notify(msg(e)))
       }}
     >
       {teaching ? '继续执行' : '接管'}
       {!teaching && armed === 'key' && <kbd>{liveKey}</kbd>}
     </button>
   )
+
   if (shouldCompact) {
     const stepNo = job ? job.history.length + 1 : 1
     const targetName = target?.name || (globalMode ? '自动模式' : 'TeachDesk')
+    const canSupplement = !!live.current && runMeta.current.active && !recording && !teaching
     return (
       <div className="mini-shell">
         <header className={'mini-bar' + (isMacNative ? ' mac' : '')} data-tauri-drag-region>
-          <span className={'mini-dot ' + (teaching ? 'teaching' : recording ? 'rec' : busy ? 'live' : 'wait')} />
+          <span
+            className={
+              'mini-dot ' +
+              (teaching
+                ? 'teaching'
+                : supplementOpen
+                  ? 'wait'
+                  : recording
+                    ? 'rec'
+                    : busy
+                      ? 'live'
+                      : 'wait')
+            }
+          />
           {target?.icon && <img className="app-icon" src={target.icon} alt="" />}
           <span className="mini-title" data-tauri-drag-region>
             {targetName}
           </span>
+          {revisionCount > 0 && <span className="mini-badge">已补充 {revisionCount}</span>}
           <MiniTimer active={busy || recording} resetKey={waiting + (recording ? 'r' : '')} />
           <button
             className="flat icon"
             title="展开主窗口"
             aria-label="展开主窗口"
-            onClick={() => setMiniDismissed(true)}
+            onClick={() => {
+              setHudQuick(false)
+              setMiniDismissed(true)
+            }}
           >
             <Maximize2 />
           </button>
         </header>
 
         <div className="mini-body">
-          {recording ? (
+          {hudQuick && !canMini ? (
+            <>
+              {done && (
+                <div className="mini-sub">
+                  <span>{done}</span>
+                </div>
+              )}
+              <form
+                className="mini-input-row"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const text = hudInput.trim()
+                  if (!text) return
+                  setHudInput('')
+                  setTask(text)
+                  start(text)
+                }}
+              >
+                <input
+                  ref={hudInputRef}
+                  aria-label="悬浮任务输入"
+                  maxLength={1500}
+                  placeholder={done ? '继续补充下一步…' : '告诉 TeachDesk 要做什么…'}
+                  value={hudInput}
+                  onChange={(e) => setHudInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      setHudQuick(false)
+                    }
+                  }}
+                />
+                <button className="primary send" type="submit" aria-label="发送任务" disabled={!hudInput.trim()}>
+                  <ArrowUp />
+                </button>
+              </form>
+            </>
+          ) : supplementOpen ? (
+            <>
+              <div className="mini-status">
+                <span>已暂停 · 输入补充要求（将覆盖后续计划）</span>
+              </div>
+              <form
+                className="mini-input-row"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void resumeAfterSupplement(supplementText)
+                }}
+              >
+                <input
+                  ref={supplementInputRef}
+                  aria-label="实时补充要求"
+                  maxLength={500}
+                  placeholder="例如：不要点第一个，改搜昨天那个文件…"
+                  value={supplementText}
+                  onChange={(e) => setSupplementText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      void resumeAfterSupplement()
+                    }
+                  }}
+                />
+                <button className="primary" type="submit" disabled={!supplementText.trim()}>
+                  应用
+                </button>
+              </form>
+              <div className="mini-actions">
+                <button className="stop" onClick={cancel}>
+                  停止
+                </button>
+                <button onClick={() => void resumeAfterSupplement()}>取消并继续</button>
+              </div>
+            </>
+          ) : recording ? (
             <>
               <div className="mini-status">
                 <span>正在录制 · 已录 {demo.length}/20 步</span>
@@ -1213,9 +1636,25 @@ function App({ status }: { status: Status }) {
           ) : teaching ? (
             <>
               <div className="mini-status">{teaching === 'waiting' ? '正在交接…' : waiting}</div>
-              <div className="mini-sub">{teaching === 'held' ? '松开 ' + liveKey + ' 继续' : runMeta.current.task}</div>
+              <div className="mini-sub">
+                {teaching === 'held' ? '松开 ' + liveKey + ' 继续' : runMeta.current.task}
+              </div>
+              {teaching === 'latched' && (
+                <input
+                  aria-label="接管说明"
+                  maxLength={140}
+                  placeholder="补充说明（可选），如：以后优先点这里"
+                  value={takeoverNote}
+                  onChange={(e) => {
+                    setTakeoverNote(e.target.value)
+                    takeoverNoteRef.current = e.target.value
+                  }}
+                />
+              )}
               <div className="mini-actions">
-                <button className="stop" onClick={cancel}>停止</button>
+                <button className="stop" onClick={cancel}>
+                  停止
+                </button>
                 {takeoverButton}
               </div>
             </>
@@ -1226,13 +1665,19 @@ function App({ status }: { status: Status }) {
                 <span>{waiting || '正在执行'}…</span>
               </div>
               <div className="mini-sub">
-                {job ? `第 ${stepNo} 步 · ${describe(job.steps[0], true)}` : task || '准备执行任务'}
+                {job ? `第 ${stepNo} 步 · ${describe(job.steps[0], true)}` : task || runMeta.current.task || '准备执行任务'}
               </div>
               <div className="mini-actions">
                 <button className="stop" onClick={cancel}>
                   <CircleStop />
                   停止 <kbd>{status.shortcuts ? (api.windowsHost ? 'Ctrl ⇧ K' : '⇧⌘K') : 'Esc'}</kbd>
                 </button>
+                {canSupplement && (
+                  <button title="暂停并补充要求" onClick={() => void openSupplement()}>
+                    <MessageSquarePlus />
+                    补充
+                  </button>
+                )}
                 {takeoverButton}
               </div>
             </>
@@ -1248,6 +1693,12 @@ function App({ status }: { status: Status }) {
                 <button className="stop" onClick={cancel}>
                   停止
                 </button>
+                {canSupplement && (
+                  <button title="暂停并补充要求" onClick={() => void openSupplement()}>
+                    <MessageSquarePlus />
+                    补充
+                  </button>
+                )}
                 {takeoverButton}
                 <button onClick={() => setJob({ ...job, paused: !job.paused })}>
                   {job.paused ? '继续' : '暂停'}
@@ -1316,10 +1767,7 @@ function App({ status }: { status: Status }) {
 
           {winPop && (
             <div className="popover">
-              <button
-                className={'pop-item ' + (globalMode ? 'active' : '')}
-                onClick={selectGlobalMode}
-              >
+              <button className={'pop-item ' + (globalMode ? 'active' : '')} onClick={selectGlobalMode}>
                 <Globe />
                 <span>自动模式（跨应用）</span>
                 {globalMode && <Check />}
@@ -1360,10 +1808,7 @@ function App({ status }: { status: Status }) {
                 <>
                   <div className="pop-sep" />
                   <div className="pop-actions">
-                    <button
-                      className={(connected ? '' : 'primary ') + 'grow'}
-                      onClick={connectGlobal}
-                    >
+                    <button className={(connected ? '' : 'primary ') + 'grow'} onClick={connectGlobal}>
                       {connected ? '断开全局连接' : '连接全局模式'}
                     </button>
                   </div>
@@ -1435,6 +1880,12 @@ function App({ status }: { status: Status }) {
                 <Minimize2 />
               </button>
             )}
+            {live.current && runMeta.current.active && !recording && !teaching && (
+              <button title="暂停并补充要求" onClick={() => void openSupplement()}>
+                <MessageSquarePlus />
+                补充
+              </button>
+            )}
             {takeoverButton}
             <button className="stop" onClick={cancel} title="停止">
               <CircleStop />
@@ -1489,7 +1940,9 @@ function App({ status }: { status: Status }) {
                       <section className="step-card">
                         <div className="row split">
                           <span className="step-meta">
-                            {job.paused ? '已暂停' : `第 ${job.history.length + 1} 步 · ${target?.name || '全局模式'}`}
+                            {job.paused
+                              ? '已暂停'
+                              : `第 ${job.history.length + 1} 步 · ${target?.name || '全局模式'}`}
                           </span>
                         </div>
                         <strong>{describe(job.steps[0])}</strong>
@@ -1509,7 +1962,11 @@ function App({ status }: { status: Status }) {
                               连续完成
                             </button>
                           )}
-                          <button className="primary" disabled={busy || job.paused} onClick={() => approve(false)}>
+                          <button
+                            className="primary"
+                            disabled={busy || job.paused}
+                            onClick={() => approve(false)}
+                          >
                             确认执行
                           </button>
                         </div>
@@ -1529,7 +1986,13 @@ function App({ status }: { status: Status }) {
                   disabled={locked}
                   value={task}
                   maxLength={1500}
-                  placeholder={cloud ? '继续描述下一步操作…' : '输入本地指令…'}
+                  placeholder={
+                    selectedSkill
+                      ? `已选技能「${selectedSkill.name}」，直接发送即可运行，或输入补充要求…`
+                      : cloud
+                        ? '继续描述下一步操作…'
+                        : '输入本地指令…'
+                  }
                   onChange={(e) => setTask(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -1562,7 +2025,7 @@ function App({ status }: { status: Status }) {
                           <MousePointer2 />
                           <span>录制示范</span>
                         </button>
-                        {cloud && connected && (
+                        {cloud && (
                           <button
                             className={'pop-item ' + (autoRun ? 'active' : '')}
                             onClick={() => {
@@ -1574,11 +2037,11 @@ function App({ status }: { status: Status }) {
                             <span>{autoRun ? '关闭连续执行' : '开启连续执行'}</span>
                           </button>
                         )}
-                        {cloud && connected && availableSkills.length > 0 && (
+                        {availableSkills.length > 0 && (
                           <>
                             <div className="pop-sep" />
                             <div className="popover-head">
-                              <span>引用技能</span>
+                              <span>运行或引用技能</span>
                             </div>
                             {availableSkills.map((s) => (
                               <button
@@ -1613,13 +2076,14 @@ function App({ status }: { status: Status }) {
                     </button>
                   )}
 
-                  {selectedSkill && cloud && (
+                  {selectedSkill && (
                     <button
                       type="button"
                       className="micro-chip"
                       onClick={() => chooseSkill('')}
-                      title="移除引用技能"
+                      title="移除选中技能"
                     >
+                      <Layers />
                       {selectedSkill.name}
                       <X />
                     </button>
@@ -1648,10 +2112,10 @@ function App({ status }: { status: Status }) {
                     title="继续执行"
                     disabled={
                       locked ||
-                      !task.trim() ||
-                      ((connected || globalMode) && cloud && (!consent || !keyReady))
+                      (!task.trim() && !selectedSkill) ||
+                      (!!task.trim() && (connected || globalMode) && cloud && (!consent || !keyReady))
                     }
-                    onClick={start}
+                    onClick={() => start()}
                   >
                     <ArrowUp />
                   </button>
@@ -1671,7 +2135,13 @@ function App({ status }: { status: Status }) {
                     disabled={locked}
                     value={task}
                     maxLength={1500}
-                    placeholder={cloud ? '描述操作…' : '输入本地指令，如「向下滚动 3 行」…'}
+                    placeholder={
+                      selectedSkill
+                        ? `已选技能「${selectedSkill.name}」，直接发送即可运行，或输入任务要求…`
+                        : cloud
+                          ? '描述操作…'
+                          : '输入本地指令，如「向下滚动 3 行」…'
+                    }
                     onChange={(e) => setTask(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -1705,7 +2175,7 @@ function App({ status }: { status: Status }) {
                             <MousePointer2 />
                             <span>录制示范</span>
                           </button>
-                          {cloud && connected && (
+                          {cloud && (
                             <button
                               className={'pop-item ' + (autoRun ? 'active' : '')}
                               onClick={() => {
@@ -1741,11 +2211,11 @@ function App({ status }: { status: Status }) {
                               <span>{showContext ? '隐藏参考内容' : '查看参考内容'}</span>
                             </button>
                           )}
-                          {cloud && connected && availableSkills.length > 0 && (
+                          {availableSkills.length > 0 && (
                             <>
                               <div className="pop-sep" />
                               <div className="popover-head">
-                                <span>引用技能</span>
+                                <span>运行或引用技能</span>
                               </div>
                               {availableSkills.map((s) => (
                                 <button
@@ -1780,13 +2250,14 @@ function App({ status }: { status: Status }) {
                       </button>
                     )}
 
-                    {selectedSkill && cloud && (
+                    {selectedSkill && (
                       <button
                         type="button"
                         className="micro-chip"
                         onClick={() => chooseSkill('')}
-                        title="移除引用技能"
+                        title="移除选中技能"
                       >
+                        <Layers />
                         {selectedSkill.name}
                         <X />
                       </button>
@@ -1815,10 +2286,10 @@ function App({ status }: { status: Status }) {
                       title="开始任务"
                       disabled={
                         locked ||
-                        !task.trim() ||
-                        ((connected || globalMode) && cloud && (!consent || !keyReady))
+                        (!task.trim() && !selectedSkill) ||
+                        (!!task.trim() && (connected || globalMode) && cloud && (!consent || !keyReady))
                       }
-                      onClick={start}
+                      onClick={() => start()}
                     >
                       <ArrowUp />
                     </button>
@@ -1886,9 +2357,7 @@ function App({ status }: { status: Status }) {
                     </button>
                   </div>
                   <p>{contextPreview.prompt || '未设置系统提示词'}</p>
-                  {contextPreview.knowledge.length > 0 && (
-                    <p>{contextPreview.knowledge.join('\n')}</p>
-                  )}
+                  {contextPreview.knowledge.length > 0 && <p>{contextPreview.knowledge.join('\n')}</p>}
                 </section>
               )}
 
@@ -1965,12 +2434,24 @@ function App({ status }: { status: Status }) {
               </div>
             </div>
 
+            {fuseTarget && (
+              <div className="status-pill">
+                <span>正在为「{fuseTarget.name}」补充示范（保留修改记录）</span>
+                <button className="flat icon" title="取消融合" onClick={() => setFuseTarget(undefined)}>
+                  <X />
+                </button>
+              </div>
+            )}
+
             <section className="box stack">
               <h3>
                 {recording
                   ? `正在记录 · ${globalMode ? '全局自动模式' : target?.name} · ${demo.length}/20`
                   : demo.length
-                    ? `已记录 ${demo.length} 步`
+                    ? `已整理 ${demo.length} 步` +
+                      (cleanedDemo && (cleanedDemo.mergedCount > 0 || cleanedDemo.foldedCount > 0)
+                        ? `（合并 ${cleanedDemo.mergedCount} 项，折叠 ${cleanedDemo.foldedCount} 项）`
+                        : '')
                     : globalMode
                       ? '点击上方「开始录制」，直接切到任意应用演示操作'
                       : '点击上方「开始录制」并在目标窗口中演示操作'}
@@ -2011,6 +2492,34 @@ function App({ status }: { status: Status }) {
                   )}
                 </div>
               ))}
+              {!recording && cleanedDemo && cleanedDemo.foldedCount > 0 && (
+                <div className="stack">
+                  <button
+                    type="button"
+                    className="quiet-link"
+                    style={{ alignSelf: 'flex-start' }}
+                    onClick={() => setShowRawDemo((v) => !v)}
+                  >
+                    {showRawDemo
+                      ? '收起已折叠操作'
+                      : `查看已折叠操作 (${cleanedDemo.foldedCount} 项，可恢复)`}
+                  </button>
+                  {showRawDemo &&
+                    cleanedDemo.steps
+                      .filter((s) => s.status === 'folded' || s.disabled)
+                      .map((s) => (
+                        <div key={s.id} className="line step-muted">
+                          <span className="grow">
+                            {s.intent} · {s.reason || '已折叠'}
+                          </span>
+                          <button className="flat" onClick={() => restoreFoldedStep(s.id)}>
+                            <RotateCcw />
+                            恢复
+                          </button>
+                        </div>
+                      ))}
+                </div>
+              )}
               {demo.length > 0 && !recording && (
                 <>
                   <input
@@ -2032,7 +2541,7 @@ function App({ status }: { status: Status }) {
                       撤销一步
                     </button>
                     <button className="primary" onClick={finish}>
-                      生成技能草稿
+                      {fuseTarget ? '融合到技能' : '生成技能草稿'}
                     </button>
                   </div>
                 </>
@@ -2047,52 +2556,49 @@ function App({ status }: { status: Status }) {
               <h1>{experienceTab ? '经验' : '技能'}</h1>
               {!draft && (p.learning || !!p.experiences?.length) && (
                 <div className="segmented">
-                  <button className={!experienceTab ? 'active' : ''} onClick={() => setExperienceTab(false)}>技能</button>
-                  <button className={experienceTab ? 'active' : ''} onClick={() => setExperienceTab(true)}>经验</button>
+                  <button className={!experienceTab ? 'active' : ''} onClick={() => setExperienceTab(false)}>
+                    技能
+                  </button>
+                  <button className={experienceTab ? 'active' : ''} onClick={() => setExperienceTab(true)}>
+                    经验
+                  </button>
                 </div>
               )}
             </div>
-            {experienceTab ? <Experiences project={p} patch={patch} convert={s => {
-              setExperienceTab(false)
-              setDraft(s)
-            }} /> : <Studio
-              {...{ draft, setDraft, notify }}
-              skills={p.skills}
-              teach={() => changePage(1)}
-              bundle={globalMode ? '*' : p.allowed}
-              run={(s, steps) => {
-                if (s.bundle === '*') {
-                  if (!globalMode) throw Error('全局技能请在左上角切换到「自动模式」后运行')
-                  if (!connected) {
-                    void work('连接 DSH', async (token) => {
-                      await api.desktop('connect_global', p.id)
-                      if (seq.current !== token) return
-                      setTarget(undefined)
-                      setConnected(true)
-                      queue(s.name, steps, true)
-                    })
-                    return
-                  }
-                  queue(s.name, steps)
-                  return
-                }
-                if (s.bundle !== target?.bundle) throw Error('请先在左上角连接 ' + api.appLabel(s.bundle))
-                queue(s.name, steps)
-              }}
-              save={(s) => {
-                patch(
-                  { skills: [s, ...p.skills.filter((x) => x.id !== s.id)] },
-                  s.name,
-                  s.approved ? '技能已审核启用' : '已保存草稿',
-                )
-                setDraft(undefined)
-              }}
-              remove={(id) => {
-                const targetSkill = p.skills.find((x) => x.id === id)
-                patch({ skills: p.skills.filter((x) => x.id !== id) }, '删除技能', targetSkill?.name || '')
-                notify('已删除技能')
-              }}
-            />}
+            {experienceTab ? (
+              <Experiences
+                project={p}
+                patch={patch}
+                convert={(s) => {
+                  setExperienceTab(false)
+                  setDraft(s)
+                }}
+              />
+            ) : (
+              <Studio
+                {...{ draft, setDraft, notify }}
+                skills={p.skills}
+                teach={(targetSkill) => {
+                  setFuseTarget(targetSkill)
+                  changePage(1)
+                }}
+                bundle={globalMode ? '*' : p.allowed}
+                run={(s, steps) => runSkillUnified(s, steps)}
+                save={(s) => {
+                  patch(
+                    { skills: [s, ...p.skills.filter((x) => x.id !== s.id)] },
+                    s.name,
+                    s.approved ? '技能已审核启用' : '已保存草稿',
+                  )
+                  setDraft(undefined)
+                }}
+                remove={(id) => {
+                  const targetSkill = p.skills.find((x) => x.id === id)
+                  patch({ skills: p.skills.filter((x) => x.id !== id) }, '删除技能', targetSkill?.name || '')
+                  notify('已删除技能')
+                }}
+              />
+            )}
           </div>
         )}
 
@@ -2134,7 +2640,9 @@ function App({ status }: { status: Status }) {
                         api
                           .revealHelper()
                           .then(() =>
-                            notify('已打开 Finder 和屏幕录制设置：直接把 DSH Computer Use.app 拖进权限列表即可'),
+                            notify(
+                              '已打开 Finder 和屏幕录制设置：直接把 DSH Computer Use.app 拖进权限列表即可',
+                            ),
                           )
                           .catch((e) => notify(msg(e)))
                       }
@@ -2196,13 +2704,25 @@ function App({ status }: { status: Status }) {
             <section className="box stack">
               <div className="row split">
                 <label htmlFor="live-key">按住接管</label>
-                <select id="live-key" value={liveKey} onChange={e => {
-                  localStorage.setItem('teachdesk.liveKey', e.target.value)
-                  setLiveKey(e.target.value)
-                }}>{['F7','F8','F9'].map(key => <option key={key}>{key}</option>)}</select>
+                <select
+                  id="live-key"
+                  value={liveKey}
+                  onChange={(e) => {
+                    localStorage.setItem('teachdesk.liveKey', e.target.value)
+                    setLiveKey(e.target.value)
+                  }}
+                >
+                  {['F7', 'F8', 'F9'].map((key) => (
+                    <option key={key}>{key}</option>
+                  ))}
+                </select>
               </div>
               <label className="inline">
-                <input type="checkbox" checked={!!p.learning} onChange={e => patch({learning:e.target.checked})}/>
+                <input
+                  type="checkbox"
+                  checked={!!p.learning}
+                  onChange={(e) => patch({ learning: e.target.checked })}
+                />
                 <span>在当前项目中记住我的纠正</span>
               </label>
             </section>
@@ -2328,137 +2848,142 @@ function App({ status }: { status: Status }) {
       >
         <aside className={'drawer' + (isMacNative ? ' mac' : '')} onClick={(e) => e.stopPropagation()}>
           <div className="drawer-top" data-tauri-drag-region>
-            <button className="flat icon" onClick={() => setDrawer(false)} title="收起侧边栏" aria-label="收起侧边栏">
+            <button
+              className="flat icon"
+              onClick={() => setDrawer(false)}
+              title="收起侧边栏"
+              aria-label="收起侧边栏"
+            >
               <PanelLeft />
             </button>
           </div>
-            <button
-              className="drawer-nav drawer-new"
-              onClick={() => {
-                if (inProject) switchProject(globalSpace.id)
-                selectThread(undefined)
-                setTask('')
-                setDone('')
-                changePage(0)
-              }}
-            >
-              <Plus />
-              <span>新任务</span>
-            </button>
-            <button className={'drawer-nav ' + (page === 2 ? 'active' : '')} onClick={() => changePage(2)}>
-              <Layers />
-              <span>技能</span>
-            </button>
-            <button className={'drawer-nav ' + (page === 1 ? 'active' : '')} onClick={() => changePage(1)}>
-              <MousePointer2 />
-              <span>示范</span>
-            </button>
-            <button className={'drawer-nav ' + (page === 4 ? 'active' : '')} onClick={() => changePage(4)}>
-              <History />
-              <span>历史</span>
-            </button>
+          <button
+            className="drawer-nav drawer-new"
+            onClick={() => {
+              if (inProject) switchProject(globalSpace.id)
+              selectThread(undefined)
+              setTask('')
+              setDone('')
+              changePage(0)
+            }}
+          >
+            <Plus />
+            <span>新任务</span>
+          </button>
+          <button className={'drawer-nav ' + (page === 2 ? 'active' : '')} onClick={() => changePage(2)}>
+            <Layers />
+            <span>技能</span>
+          </button>
+          <button className={'drawer-nav ' + (page === 1 ? 'active' : '')} onClick={() => changePage(1)}>
+            <MousePointer2 />
+            <span>示范</span>
+          </button>
+          <button className={'drawer-nav ' + (page === 4 ? 'active' : '')} onClick={() => changePage(4)}>
+            <History />
+            <span>历史</span>
+          </button>
 
-            {threads.length > 0 && (
-              <>
-                <div className="pop-sep" />
-                <div className="drawer-section-head">
-                  <span>最近</span>
-                </div>
-                {threads.map((t) => (
-                  <div key={t.id} className="drawer-thread-row">
-                    <button
-                      className={'drawer-nav grow ' + (page === 0 && threadId === t.id ? 'active' : '')}
-                      disabled={frozen}
-                      onClick={() => {
-                        selectThread(t.id)
-                        changePage(0)
-                      }}
-                    >
-                      <MessageSquare />
-                      <span>{t.title}</span>
-                    </button>
-                    <button
-                      className="danger-ghost"
-                      title="删除对话"
-                      aria-label="删除对话"
-                      disabled={frozen}
-                      onClick={() => removeThread(t.id)}
-                    >
-                      <Trash2 />
-                    </button>
-                  </div>
-                ))}
-              </>
-            )}
-
-            <div className="pop-sep" />
-            <div className="drawer-section-head">
-              <span>项目</span>
-              <button
-                className="flat icon"
-                disabled={frozen}
-                title="新建或导入项目"
-                onClick={() => {
-                  setDrawer(false)
-                  setMenu(true)
-                }}
-              >
-                <Plus />
-              </button>
-            </div>
-            {userProjects.length === 0 ? (
-              <button
-                className="drawer-nav drawer-muted"
-                disabled={frozen}
-                onClick={() => {
-                  setDrawer(false)
-                  setMenu(true)
-                }}
-              >
-                <Folder />
-                <span>新建项目</span>
-              </button>
-            ) : (
-              userProjects.map((q) => (
-                <div key={q.id} className="row">
+          {threads.length > 0 && (
+            <>
+              <div className="pop-sep" />
+              <div className="drawer-section-head">
+                <span>最近</span>
+              </div>
+              {threads.map((t) => (
+                <div key={t.id} className="drawer-thread-row">
                   <button
-                    className={'drawer-nav grow ' + (p.id === q.id ? 'active' : '')}
+                    className={'drawer-nav grow ' + (page === 0 && threadId === t.id ? 'active' : '')}
                     disabled={frozen}
-                    onClick={() => switchProject(q.id)}
+                    onClick={() => {
+                      selectThread(t.id)
+                      changePage(0)
+                    }}
                   >
-                    <Folder />
-                    <span>{q.name}</span>
+                    <MessageSquare />
+                    <span>{t.title}</span>
                   </button>
                   <button
                     className="danger-ghost"
-                    title="删除项目"
-                    aria-label="删除项目"
+                    title="删除对话"
+                    aria-label="删除对话"
                     disabled={frozen}
-                    onClick={() => removeProject(q.id)}
+                    onClick={() => removeThread(t.id)}
                   >
                     <Trash2 />
                   </button>
                 </div>
-              ))
-            )}
+              ))}
+            </>
+          )}
 
-            <div className="grow" />
+          <div className="pop-sep" />
+          <div className="drawer-section-head">
+            <span>项目</span>
+            <button
+              className="flat icon"
+              disabled={frozen}
+              title="新建或导入项目"
+              onClick={() => {
+                setDrawer(false)
+                setMenu(true)
+              }}
+            >
+              <Plus />
+            </button>
+          </div>
+          {userProjects.length === 0 ? (
+            <button
+              className="drawer-nav drawer-muted"
+              disabled={frozen}
+              onClick={() => {
+                setDrawer(false)
+                setMenu(true)
+              }}
+            >
+              <Folder />
+              <span>新建项目</span>
+            </button>
+          ) : (
+            userProjects.map((q) => (
+              <div key={q.id} className="row">
+                <button
+                  className={'drawer-nav grow ' + (p.id === q.id ? 'active' : '')}
+                  disabled={frozen}
+                  onClick={() => switchProject(q.id)}
+                >
+                  <Folder />
+                  <span>{q.name}</span>
+                </button>
+                <button
+                  className="danger-ghost"
+                  title="删除项目"
+                  aria-label="删除项目"
+                  disabled={frozen}
+                  onClick={() => removeProject(q.id)}
+                >
+                  <Trash2 />
+                </button>
+              </div>
+            ))
+          )}
 
-            {saved === '保存失败' && <p className="quiet-row">保存失败</p>}
+          <div className="grow" />
 
-            {api.native && (
-              <button
-                className="drawer-nav"
-                onClick={() => {
-                  setDrawer(false)
-                  api.showQuick().catch((e) => notify(msg(e)))
-                }}
-              >
-                <Keyboard />
-                <span>快速输入</span>
-                {status.shortcuts && <kbd>{api.windowsHost ? 'Ctrl ⇧ J' : '⇧⌘J'}</kbd>}
-              </button>
-            )}
+          {saved === '保存失败' && <p className="quiet-row">保存失败</p>}
+
+          {api.native && (
+            <button
+              className="drawer-nav"
+              onClick={() => {
+                setDrawer(false)
+                handleHudToggle()
+              }}
+            >
+              <Keyboard />
+              <span>悬浮助手</span>
+              {status.shortcuts && <kbd>{api.windowsHost ? 'Ctrl ⇧ J' : '⇧⌘J'}</kbd>}
+            </button>
+          )}
 
           <button className={'drawer-nav ' + (page === 3 ? 'active' : '')} onClick={() => changePage(3)}>
             <Settings />
@@ -2466,6 +2991,40 @@ function App({ status }: { status: Status }) {
           </button>
         </aside>
       </div>
+
+      {/* Scope confirmation modal when launching cross-app skill from WindowBound mode */}
+      {scopePrompt && (
+        <div className="overlay" onClick={() => setScopePrompt(undefined)}>
+          <section className="modal stack" onClick={(e) => e.stopPropagation()}>
+            <div className="row split">
+              <h2>切换到自动模式？</h2>
+              <button className="flat icon" title="关闭" onClick={() => setScopePrompt(undefined)}>
+                <X />
+              </button>
+            </div>
+            <p>
+              技能「{scopePrompt.skill.name}」面向 {scopePrompt.requiredApp}，当前仅锁定了单个窗口。是否切换到全局自动模式并运行？
+            </p>
+            <div className="row end">
+              <button onClick={() => setScopePrompt(undefined)}>取消</button>
+              <button
+                className="primary"
+                onClick={() => {
+                  const pending = scopePrompt
+                  setScopePrompt(undefined)
+                  try {
+                    runSkillUnified(pending.skill, pending.steps, true)
+                  } catch (e) {
+                    notify(msg(e))
+                  }
+                }}
+              >
+                切换并运行
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* Project management modal */}
       {menu && (

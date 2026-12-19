@@ -217,9 +217,10 @@ static RECORDER: std::sync::LazyLock<Mutex<Recorder>> = std::sync::LazyLock::new
 // Installed from the synchronous UI command on the WebView message loop.
 // Ignore injected events, overlays and clicks in other windows of the same app.
 unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> {
-    if e.flags & LLMHF_INJECTED != 0 || (msg == WM_LBUTTONUP && !r.correction) {
+    if e.flags & LLMHF_INJECTED != 0 {
         return None;
     }
+    let limit = if r.correction { 40 } else { 60 };
     let t = if r.global {
         let hwnd = GetForegroundWindow();
         if GetAncestor(WindowFromPoint(e.pt), GA_ROOT) != hwnd {
@@ -248,7 +249,11 @@ unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> 
         (x as u32 * 1000 / t.width) as u16,
         (y as u32 * 1000 / t.height) as u16,
     );
-    let step = if msg == WM_MOUSEWHEEL {
+    if r.global && r.last_pid != t.pid && r.steps.len() < limit - 1 {
+        r.last_pid = t.pid;
+        r.steps.push(json!({"kind":"switch","app":t.name,"ms":e.time}));
+    }
+    if msg == WM_MOUSEWHEEL {
         let delta = (e.mouseData >> 16) as i16;
         if delta == 0
             || r.last_scroll
@@ -257,28 +262,19 @@ unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> 
             return None;
         }
         r.last_scroll = Some(e.time);
-        Action::Scroll {
-            x,
-            y,
-            delta: if delta > 0 { 3 } else { -3 },
-        }
-    } else {
-        Action::Click { x, y }
-    };
-    if r.global && r.last_pid != t.pid && r.steps.len() < 19 {
-        r.last_pid = t.pid;
-        r.steps.push(json!(Action::Switch {
-            app: t.name.clone()
+        r.steps.push(json!({
+            "kind": "scroll",
+            "x": x,
+            "y": y,
+            "delta": if delta > 0 { 3 } else { -3 },
+            "ms": e.time
         }));
-    }
-    if r.correction && msg != WM_MOUSEWHEEL {
+    } else {
         let kind = if msg == WM_LBUTTONUP { "up" } else { "click" };
         r.steps
             .push(json!({"kind":kind, "x":x, "y":y, "ms":e.time}));
-    } else {
-        r.steps.push(json!(step));
     }
-    if r.steps.len() >= if r.correction { 40 } else { 20 } {
+    if r.steps.len() >= limit {
         r.detach()
     }
     Some(())

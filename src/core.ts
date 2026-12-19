@@ -33,6 +33,11 @@ export type Skill = {
   versions: Step[][]
   approved: boolean
   experienceId?: string
+  schemaVersion?: 2
+  scope?: 'global' | 'window'
+  applications?: string[]
+  semanticSteps?: import('./skill.ts').SemanticStep[]
+  stats?: { runs: number; successes: number; lastRunAt?: number }
 }
 export type Turn = {
   id: string
@@ -292,9 +297,11 @@ export function context(
     priorTurns?: { task: string; summary: string }[]
     checkpoint?: string
     reasoningEffort?: ReasoningEffort
+    revisions?: string[]
   },
 ) {
-  const words = task.toLowerCase().match(/[a-z0-9_]+|[\u4e00-\u9fff]/g) ?? []
+  const revisionText = (opts?.revisions ?? []).join(' ')
+  const words = (task + ' ' + revisionText).toLowerCase().match(/[a-z0-9_]+|[\u4e00-\u9fff]/g) ?? []
   const knowledge = p.knowledge
     .split('\n')
     .map((line) => ({ line, score: words.filter((w) => line.toLowerCase().includes(w)).length }))
@@ -302,7 +309,10 @@ export function context(
     .sort((a, b) => b.score - a.score)
     .slice(0, 5)
     .map((s) => s.line.slice(0, 400))
-  if (skill && (!skill.approved || (skill.bundle !== '*' && (!target || skill.bundle !== target.bundle))))
+  if (
+    skill &&
+    (!skill.approved || (!opts?.globalMode && skill.bundle !== '*' && (!target || skill.bundle !== target.bundle)))
+  )
     throw Error('技能未审核或与目标应用不符')
   const seenWins = new Set<string>()
   const compactWins = (opts?.windows ?? [])
@@ -319,12 +329,14 @@ export function context(
       width: w.width,
       height: w.height,
     }))
+  const revisions = (opts?.revisions ?? []).map((r) => r.trim()).filter(Boolean).slice(-6)
   return {
     task,
     application: target ? target.name : '未绑定窗口（全局自动模式）',
     prompt: p.prompt,
     knowledge,
     completed: completed.slice(-MAX_TASK_ACTIONS),
+    ...(revisions.length ? { revisions } : {}),
     ...(opts?.checkpoint ? { checkpoint: opts.checkpoint } : {}),
     ...(opts?.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
     ...(opts?.priorTurns?.length ? { conversationHistory: opts.priorTurns.slice(-3) } : {}),
@@ -334,7 +346,17 @@ export function context(
           availableWindows: compactWins,
         }
       : {}),
-    demonstration: skill ? { name: skill.name, note: skill.note, steps: skill.versions.at(-1) } : undefined,
+    demonstration: skill
+      ? {
+          name: skill.name,
+          bundle: skill.bundle,
+          note: skill.note,
+          steps: skill.versions.at(-1),
+          ...(skill.semanticSteps?.length
+            ? { intents: skill.semanticSteps.map((s) => s.intent).slice(0, 20) }
+            : {}),
+        }
+      : undefined,
   }
 }
 export function pack(p: Project, withContext: boolean) {
@@ -342,7 +364,29 @@ export function pack(p: Project, withContext: boolean) {
     format: 'teachdesk/2',
     name: p.name,
     ...(withContext ? { prompt: p.prompt, knowledge: p.knowledge } : {}),
-    skills: p.skills.filter(s => !s.experienceId || s.approved).map(({ bundle, name, versions, note }) => ({ bundle, name, versions, note })),
+    skills: p.skills
+      .filter((s) => !s.experienceId || s.approved)
+      .map(({ bundle, name, versions, note, schemaVersion, scope, applications, semanticSteps }) => ({
+        bundle,
+        name,
+        versions,
+        note,
+        ...(schemaVersion ? { schemaVersion } : {}),
+        ...(scope ? { scope } : {}),
+        ...(applications?.length ? { applications } : {}),
+        ...(semanticSteps?.length
+          ? {
+              semanticSteps: semanticSteps.map(({ id, intent, target, expected, confidence, manualDescription }) => ({
+                id,
+                intent,
+                ...(target ? { target } : {}),
+                ...(expected ? { expected } : {}),
+                ...(confidence ? { confidence } : {}),
+                ...(manualDescription ? { manualDescription } : {}),
+              })),
+            }
+          : {}),
+      })),
   }
 }
 export function unpack(raw: any): Project {
@@ -354,13 +398,61 @@ export function unpack(raw: any): Project {
   p.skills = raw.skills.map((s: any) => {
     if (!Array.isArray(s?.versions) || !s.versions.length || s.versions.length > 30)
       throw Error('技能修改记录无效')
+    const versions = s.versions.map((v: unknown) => validate(v, true))
+    const latest = versions[versions.length - 1]
+    const apps = Array.isArray(s.applications)
+      ? s.applications
+          .filter((a: unknown): a is string => typeof a === 'string' && a.trim().length > 0 && a.length <= 120)
+          .slice(0, 12)
+      : undefined
+    const semanticSteps =
+      Array.isArray(s.semanticSteps) && s.semanticSteps.length === latest.length
+        ? latest.map((step: Step, idx: number) => {
+            const item = s.semanticSteps[idx]
+            const intent =
+              item && typeof item.intent === 'string' && item.intent.trim()
+                ? (() => {
+                    try {
+                      return checkText(item.intent, 120)
+                    } catch {
+                      return describe(step)
+                    }
+                  })()
+                : describe(step)
+            const expected =
+              item && typeof item.expected === 'string' && item.expected.trim()
+                ? (() => {
+                    try {
+                      return checkText(item.expected, 120)
+                    } catch {
+                      return undefined
+                    }
+                  })()
+                : undefined
+            return {
+              id: item && typeof item.id === 'string' && item.id.length <= 64 ? item.id : `step-${idx + 1}`,
+              intent,
+              step,
+              ...(expected ? { expected } : {}),
+              ...(item?.confidence === 'high' || item?.confidence === 'medium' || item?.confidence === 'low'
+                ? { confidence: item.confidence }
+                : {}),
+              ...(item?.manualDescription === true ? { manualDescription: true } : {}),
+              status: 'kept' as const,
+            }
+          })
+        : undefined
     return {
       id: uid(),
       name: checkText(s.name),
       bundle: checkText(s.bundle, 255),
       approved: false,
       note: typeof s.note === 'string' ? s.note.slice(0, 500) : '',
-      versions: s.versions.map((v: unknown) => validate(v, true)),
+      versions,
+      ...(s.schemaVersion === 2 || semanticSteps ? { schemaVersion: 2 as const } : {}),
+      ...(s.scope === 'global' || s.scope === 'window' ? { scope: s.scope } : {}),
+      ...(apps?.length ? { applications: apps } : {}),
+      ...(semanticSteps ? { semanticSteps } : {}),
     }
   })
   return p

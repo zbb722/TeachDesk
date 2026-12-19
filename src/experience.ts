@@ -73,6 +73,7 @@ export function gestures(samples: PointerSample[]): Gesture[] {
 export type Correction = {
   events: Gesture[]
   interrupted?: string
+  note?: string
   learn: boolean
 }
 

@@ -781,8 +781,17 @@ impl Session {
                     other => other?,
                 };
                 let found = rows
-                    .into_iter()
+                    .iter()
                     .find(|b| b.name == *name)
+                    .cloned()
+                    .or_else(|| {
+                        let target_norm = name.trim().to_lowercase();
+                        let mut fuzzy: Vec<_> = rows
+                            .into_iter()
+                            .filter(|b| b.name.trim().to_lowercase() == target_norm)
+                            .collect();
+                        (fuzzy.len() == 1).then(|| fuzzy.remove(0))
+                    })
                     .ok_or("没有找到唯一、可用的同名按钮，请改用坐标点击或重试")?;
                 let [x, y, w, h] = found.rect;
                 point = Some(((x + w / 2.).round() as i32, (y + h / 2.).round() as i32));
@@ -1272,6 +1281,7 @@ fn dsh_permissions() {
         connection: Mutex::new(None),
         observation: Mutex::new(None),
         saved_bounds: Mutex::new(None),
+        hud_pos: Mutex::new(None),
     };
     let mut session = Session::open(&state, 0).unwrap();
     let permissions = session.check(&state, 0).unwrap();
@@ -1399,6 +1409,7 @@ fn test_store(target: &Target) -> Store {
         connection: Mutex::new(None),
         observation: Mutex::new(None),
         saved_bounds: Mutex::new(None),
+        hud_pos: Mutex::new(None),
     };
     let ws = json!({"current":"test","projects":[{"id":"test","allowed":target.bundle}]});
     let sql = state.db.lock().unwrap();

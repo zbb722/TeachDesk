@@ -217,6 +217,8 @@ try {
     'early-release': ['done', ['switch', 'click', 'tab']],
     'late-plan': ['done', ['switch', 'tab']],
     'first-skill': ['done', ['switch', 'click', 'type']],
+    'global-app-skill': ['done', ['switch', 'click', 'type']],
+    supplement: ['done', ['switch', 'tab']],
   }
   for (const [scenario, [status, ops]] of Object.entries(expected)) {
     const page = await browser.newPage({ viewport: { width: 1140, height: 770 } })
@@ -236,9 +238,9 @@ try {
           id: 's1',
           name: 'Demo',
           note: '',
-          bundle: '*',
+          bundle: test === 'global-app-skill' ? 'example' : '*',
           approved: true,
-          versions: [[sw, click, type]],
+          versions: [test === 'global-app-skill' ? [click, type] : [sw, click, type]],
         }
         const p = {
           id: 'p1',
@@ -274,6 +276,14 @@ try {
               if (a.op === 'finish') {
                 state.finished = true
                 return { ticket: 3, steps: [click] }
+              }
+              if (a.op === 'pause_for_input') {
+                state.pausedForInput = true
+                return true
+              }
+              if (a.op === 'resume_from_input') {
+                state.resumedFromInput = true
+                return { ticket: 4 }
               }
               if (a.op === 'disarm') state.disarmed = true
               return
@@ -313,7 +323,7 @@ try {
               }
               if (a.op === 'check_ready') {
                 state.checks++
-                if (['hold', 'latch', 'cancel-hold', 'early-release'].includes(test)) {
+                if (['hold', 'latch', 'cancel-hold', 'early-release', 'supplement'].includes(test)) {
                   state.checking = true
                   await new Promise((resolve) => setTimeout(resolve, 500))
                 }
@@ -336,11 +346,16 @@ try {
               state.checkpoint = JSON.parse(a.payload).checkpoint
               state.plans.push(JSON.parse(a.payload).reasoningEffort)
               const n = state.plans.length
-              const { surfaceChange, completed } = JSON.parse(a.payload)
+              const parsedPayload = JSON.parse(a.payload)
+              const { surfaceChange, completed, revisions } = parsedPayload
+              if (revisions?.length) state.revisions = revisions
               if (surfaceChange) state.recovery = { surfaceChange, completed, observed: state.observed }
               if (test === 'late-plan' && n === 2) {
                 state.checking = true
                 await new Promise((resolve) => setTimeout(resolve, 500))
+              }
+              if (test === 'supplement' && revisions?.length) {
+                return JSON.stringify(n === 3 ? { action: key, reason: '按补充要求执行' } : { done: '已按补充要求完成' })
               }
               if (JSON.parse(a.payload).correction) {
                 state.correction = JSON.parse(a.payload).correction
@@ -381,7 +396,7 @@ try {
       await page.goto('http://127.0.0.1:5173')
       const click = (name) => page.getByRole('button', { name, exact: true }).first().click()
       if (scenario.includes('skill')) {
-        if (scenario !== 'first-skill') {
+        if (scenario !== 'first-skill' && scenario !== 'global-app-skill') {
           await page.locator('.target-trigger').click()
           await click('连接全局模式')
           await page.waitForFunction(() => window.probe.observed > 0)
@@ -422,6 +437,12 @@ try {
           else if (scenario === 'latch') await click('继续执行')
           else await page.evaluate(() => window.probe.signal(false))
         }
+      }
+      if (scenario === 'supplement') {
+        await page.waitForFunction(() => window.probe.checking)
+        await click('补充')
+        await page.getByLabel('实时补充要求').fill('改用 Tab 移动焦点')
+        await click('应用')
       }
       await page.waitForFunction(() => window.probe.turns?.length && !window.probe.highlighted, undefined, {
         timeout: 5000,
@@ -464,7 +485,11 @@ try {
       if (scenario === 'churn') assert.equal(result.rejected, 3)
       if (scenario === 'stale-skill') assert.equal(result.plans.length, 0)
       if (scenario === 'stop-replan') assert.equal(result.observed, 2)
-      if (scenario === 'first-skill') assert.equal(result.observed, 0)
+      if (scenario === 'first-skill' || scenario === 'global-app-skill') assert.equal(result.observed, 0)
+      if (scenario === 'supplement') {
+        assert.ok(result.pausedForInput && result.resumedFromInput)
+        assert.deepEqual(result.revisions, ['改用 Tab 移动焦点'])
+      }
       if (scenario === 'stop-skill') assert.ok(result.cancelled)
       console.log(scenario, 'passed')
     } finally {

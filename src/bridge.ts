@@ -167,11 +167,20 @@ export function on<T>(name: string, fn: (data: T) => void) {
   }
 }
 export const submitQuick = (text: string) => invoke('quick_task', { text })
-export const setCompactMode = (compact: boolean) =>
-  native ? invoke<void>('set_compact_mode', { compact }).catch(() => {}) : Promise.resolve()
+export const setCompactMode = (
+  compact: boolean,
+  opts?: { height?: number; focus?: boolean },
+) =>
+  native
+    ? invoke<void>('set_compact_mode', {
+        compact,
+        ...(opts?.height !== undefined ? { height: opts.height } : {}),
+        ...(opts?.focus !== undefined ? { focus: opts.focus } : {}),
+      }).catch(() => {})
+    : Promise.resolve()
 
 export const liveControl = <T = void>(
-  op: 'arm' | 'disarm' | 'press' | 'ready' | 'finish',
+  op: 'arm' | 'disarm' | 'press' | 'ready' | 'finish' | 'pause_for_input' | 'resume_from_input',
   ticket?: number,
   key?: string,
 ) => invoke<T>('live_control', { op, ticket, key })
