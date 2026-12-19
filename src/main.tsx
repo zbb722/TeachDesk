@@ -48,6 +48,8 @@ import {
   decision,
   point,
   suggestButton,
+  stepDelayMs,
+  selectReasoningEffort,
   type ButtonHint,
   type Target,
   type Frame,
@@ -60,10 +62,12 @@ import {
 } from './core'
 import { Studio, StepFields, newSkill } from './Studio'
 import * as api from './bridge'
+import { startPerf } from './perf'
 import './style.css'
 
 type Permissions = { accessibility: boolean; screenRecording: boolean }
 type ThemeMode = 'system' | 'light' | 'dark'
+type ReadyCheck = { ready?: boolean; popupChanged?: boolean; foreground?: boolean }
 type Job = {
   title: string
   steps: Step[]
@@ -87,6 +91,20 @@ function applyTheme(mode: ThemeMode) {
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const fatalSessionError = (text: string) =>
   /超时|连接中断|MCP 请求失败|重新连接|目标窗口已关闭/.test(text)
+
+// Isolated 1-second timer component so ticking elapsed seconds in mini-HUD
+// never re-renders the entire App component tree.
+function MiniTimer({ active, resetKey }: { active: boolean; resetKey: string }) {
+  const [elapsed, setElapsed] = useState(0)
+  useEffect(() => {
+    setElapsed(0)
+    if (!active) return
+    const id = window.setInterval(() => setElapsed((n) => n + 1), 1000)
+    return () => clearInterval(id)
+  }, [active, resetKey])
+  if (!active) return null
+  return <span className="mini-timer">{elapsed}s</span>
+}
 
 function Quick() {
   const [text, set] = useState('')
@@ -169,7 +187,15 @@ function App({ status }: { status: Status }) {
   const [winPop, setWinPop] = useState(false)
   const [plusPop, setPlusPop] = useState(false)
   const [menu, setMenu] = useState(false)
-  const [showPreview, setShowPreview] = useState(false)
+  const [showPreview, setShowPreviewState] = useState(false)
+  const showPreviewRef = useRef(false)
+  const setShowPreview = (next: boolean | ((v: boolean) => boolean)) => {
+    setShowPreviewState((prev) => {
+      const val = typeof next === 'function' ? next(prev) : next
+      showPreviewRef.current = val
+      return val
+    })
+  }
   const [showContext, setShowContext] = useState(false)
   const [name, setName] = useState('')
   const [task, setTask] = useState('')
@@ -229,14 +255,18 @@ function App({ status }: { status: Status }) {
   const [done, setDone] = useState('')
   const [activeRun, setActiveRun] = useState(false)
   const [miniDismissed, setMiniDismissed] = useState(false)
-  const [elapsed, setElapsed] = useState(0)
   const [threadId, setThreadId] = useState<string>()
   const threadIdRef = useRef<string | undefined>(undefined)
   const selectThread = (id?: string) => {
     threadIdRef.current = id
     setThreadId(id)
   }
-  const runMeta = useRef<{ task: string; steps: Step[]; active: boolean }>({ task: '', steps: [], active: false })
+  const runMeta = useRef<{ task: string; steps: Step[]; active: boolean; failures: number }>({
+    task: '',
+    steps: [],
+    active: false,
+    failures: 0,
+  })
   const chatEnd = useRef<HTMLDivElement>(null)
   const seq = useRef(0)
   const timeout = useRef<number>(0)
@@ -265,15 +295,20 @@ function App({ status }: { status: Status }) {
     void api.setCompactMode(shouldCompact)
   }, [shouldCompact])
 
+  // On-demand preview hydration when user toggles "查看窗口预览" on for a zero-copy observation.
   useEffect(() => {
-    if (!busy && !recording) {
-      setElapsed(0)
-      return
+    if (!showPreview || !frame?.observationId || frame.data) return
+    let live = true
+    api
+      .previewObservation(frame.observationId)
+      .then((hydrated) => {
+        if (live) setFrame(hydrated)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
     }
-    setElapsed(0)
-    const id = window.setInterval(() => setElapsed((n) => n + 1), 1000)
-    return () => clearInterval(id)
-  }, [busy, recording, waiting])
+  }, [showPreview, frame?.observationId, frame?.data])
 
   const refresh = () =>
     api
@@ -374,7 +409,7 @@ function App({ status }: { status: Status }) {
     let live = true
     setSaved('保存中…')
     api
-      .save(ws)
+      .save(ws, busy ? 400 : 0)
       .then(() => {
         if (live) setSaved('本地已保存')
       })
@@ -387,7 +422,7 @@ function App({ status }: { status: Status }) {
     return () => {
       live = false
     }
-  }, [ws])
+  }, [ws, busy])
 
   const callbacks = useRef({ stop: () => {}, quick: (_s: string) => {} })
   callbacks.current = {
@@ -448,7 +483,7 @@ function App({ status }: { status: Status }) {
     seq.current++
     if (runMeta.current.active) {
       recordTurn(runMeta.current.task, job?.history ?? runMeta.current.steps, 'stopped', '已手动停止')
-      runMeta.current = { task: '', steps: [], active: false }
+      runMeta.current = { task: '', steps: [], active: false, failures: 0 }
     }
     if (recording) {
       setRecording(false)
@@ -541,7 +576,7 @@ function App({ status }: { status: Status }) {
         const text = msg(e)
         if (runMeta.current.active) {
           recordTurn(runMeta.current.task, runMeta.current.steps, 'error', text)
-          runMeta.current = { task: '', steps: [], active: false }
+          runMeta.current = { task: '', steps: [], active: false, failures: 0 }
         }
         setRecording(false)
         setJob(undefined)
@@ -558,9 +593,26 @@ function App({ status }: { status: Status }) {
     }
   }
 
-  async function observe(id: number, t = targetRef.current, isGlobal = globalMode) {
-    const next = await api.desktop<Frame>('observe', p.id, isGlobal ? undefined : t)
+  async function observe(
+    id: number,
+    t = targetRef.current,
+    isGlobal = globalMode,
+    withImage = showPreviewRef.current,
+  ) {
+    const endPerf = startPerf('ui.observe')
+    const next = await api.desktop<Frame>(
+      'observe',
+      p.id,
+      isGlobal ? undefined : t,
+      undefined,
+      withImage,
+    )
     if (id !== seq.current) throw Error('已停止')
+    endPerf({
+      mime: next.mimeType,
+      bytes: next.bytes ?? next.data?.length ?? 0,
+      inline: !!next.data,
+    })
     setFrame(next)
     return next
   }
@@ -630,41 +682,91 @@ function App({ status }: { status: Status }) {
 
   async function dispatchStep(token: number, currentJob: Job, continuous: boolean): Promise<void> {
     const step = currentJob.steps[0]
+    const remaining = currentJob.steps.slice(1)
+    const hasMore = remaining.length > 0
     setWaiting('正在执行 · ' + describe(step, true))
+    const endExec = startPerf('ui.execute')
     const res = await api.desktop<{ dispatched?: boolean; target?: Target | null }>(
       'execute',
       p.id,
       globalMode ? undefined : targetRef.current,
       step,
     )
+    endExec({ kind: step.kind, ai: currentJob.ai, remaining: remaining.length })
     if (token !== seq.current) return
     if (step.kind === 'switch' && res?.target) {
       setTarget(res.target)
     }
     const activeName = targetRef.current?.name || '全局模式'
     patch({}, activeName, '已批准并派发 · ' + describe(step, true))
-    setWaiting('正在观察窗口…')
-    await new Promise((resolve) => setTimeout(resolve, 250))
-    if (token !== seq.current) return
-    const shot = await observe(token)
     const history = [...currentJob.history, step]
     runMeta.current.steps = history
+
+    // Adaptive wait based on action type instead of a fixed 250ms sleep.
+    const delay = stepDelayMs(step, hasMore && step.kind !== 'switch')
+    const endWait = startPerf('ui.wait')
+    await new Promise((resolve) => setTimeout(resolve, delay))
+    endWait({ kind: step.kind, delayMs: delay })
+    if (token !== seq.current) return
+
+    // Fast path for remaining steps inside a validated batch (AI multi-action or local skill):
+    // run a lightweight precondition check (no screenshot/AX dump) instead of full observe + LLM call.
+    if (hasMore && step.kind !== 'switch') {
+      let batchValid = true
+      if (api.native && targetRef.current) {
+        try {
+          const check = await api.desktop<ReadyCheck>(
+            'check_ready',
+            p.id,
+            globalMode ? undefined : targetRef.current,
+          )
+          if (token !== seq.current) return
+          if (check && (check.ready === false || check.popupChanged === true)) {
+            batchValid = false
+          }
+        } catch {
+          batchValid = false
+        }
+      }
+      if (batchValid) {
+        const nextJob: Job = { ...currentJob, steps: remaining, history }
+        setJob(nextJob)
+        if (continuous) {
+          await dispatchStep(token, nextJob, true)
+        }
+        return
+      }
+      runMeta.current.failures += 1
+    }
+
+    // If an AI job has finished its batch (or a precondition changed / switch occurred), re-observe and plan.
     if (currentJob.ai) {
+      setWaiting('正在观察窗口…')
+      const shot = await observe(token)
       await think(token, currentJob.title, history, shot, continuous)
       return
     }
-    if (currentJob.steps.length > 1) {
-      const nextJob = { ...currentJob, steps: currentJob.steps.slice(1), history }
+
+    // Local skill replay: zero-model fast path. If more steps remain after a switch, continue directly.
+    if (hasMore) {
+      const nextJob: Job = { ...currentJob, steps: remaining, history }
       setJob(nextJob)
-      if (continuous) await dispatchStep(token, nextJob, true)
-    } else {
-      const summary = '已派发 ' + history.length + ' 步，请核对结果'
-      recordTurn(currentJob.title, history, 'done', summary)
-      runMeta.current = { task: '', steps: [], active: false }
-      setJob(undefined)
-      setTask('')
-      setDone(summary)
+      if (continuous) {
+        await dispatchStep(token, nextJob, true)
+      }
+      return
     }
+
+    // Skill replay completed: refresh preview only if user currently has preview panel open.
+    if (showPreviewRef.current) {
+      await observe(token).catch(() => {})
+    }
+    const summary = '已派发 ' + history.length + ' 步，请核对结果'
+    recordTurn(currentJob.title, history, 'done', summary)
+    runMeta.current = { task: '', steps: [], active: false, failures: 0 }
+    setJob(undefined)
+    setTask('')
+    setDone(summary)
   }
 
   async function think(
@@ -674,10 +776,10 @@ function App({ status }: { status: Status }) {
     shot: Frame,
     continuous = false,
   ): Promise<void> {
-    if (history.length >= 12) {
-      const summary = '已达到 12 步上限，请检查目标窗口后继续。'
+    if (history.length >= 16) {
+      const summary = '已达到 16 步上限，请检查目标窗口后继续。'
       recordTurn(title, history, 'stopped', summary)
-      runMeta.current = { task: '', steps: [], active: false }
+      runMeta.current = { task: '', steps: [], active: false, failures: 0 }
       setDone(summary)
       setTask('')
       setJob(undefined)
@@ -688,22 +790,34 @@ function App({ status }: { status: Status }) {
     const liveWins = needWins ? await api.windows().catch(() => choices) : globalMode ? choices : undefined
     if (needWins && liveWins) setChoices(liveWins)
     const priorTurns = (threads.find((t) => t.id === threadIdRef.current)?.turns ?? [])
-      .slice(-4)
+      .slice(-3)
       .map((t) => ({ task: t.task, summary: t.summary }))
+    const reasoningEffort = selectReasoningEffort({
+      failures: runMeta.current.failures,
+      history,
+      hasSkill: !!selectedSkill,
+    })
+    const endPlan = startPerf('ui.plan')
     const raw = await api.plan(
       context(p, title, targetRef.current, history, selectedSkill, {
         globalMode,
         windows: liveWins,
         priorTurns,
+        reasoningEffort,
       }),
       shot,
     )
     if (token !== seq.current) return
     const response = decision(raw)
-    if ('action' in response) {
+    endPlan({
+      effort: reasoningEffort,
+      batchSize: 'actions' in response ? response.actions.length : 0,
+    })
+    runMeta.current.failures = 0
+    if ('actions' in response) {
       const nextJob: Job = {
         title,
-        steps: [response.action],
+        steps: response.actions,
         reason: response.reason,
         ai: true,
         history,
@@ -716,7 +830,7 @@ function App({ status }: { status: Status }) {
     } else {
       const info = 'done' in response ? response.done : '已停止 · ' + response.blocked
       recordTurn(title, history, 'done' in response ? 'done' : 'blocked', info)
-      runMeta.current = { task: '', steps: [], active: false }
+      runMeta.current = { task: '', steps: [], active: false, failures: 0 }
       setDone(info)
       setTask('')
       patch({}, 'DeepSeek Flash', 'done' in response ? '模型报告已完成，待人工核对' : '模型主动停止')
@@ -741,7 +855,7 @@ function App({ status }: { status: Status }) {
         notify('请先在设置中开启「允许读屏」')
         return
       }
-      runMeta.current = { task: text, steps: [], active: true }
+      runMeta.current = { task: text, steps: [], active: true, failures: 0 }
       setActiveRun(true)
       setMiniDismissed(false)
       void work(connected ? '分析任务' : '连接 DSH', async (token) => {
@@ -770,7 +884,7 @@ function App({ status }: { status: Status }) {
   function queue(title: string, steps: Step[]) {
     if (!connected || (!globalMode && !target)) throw Error('请先在左上角连接目标窗口或开启全局模式')
     const safe = validate(steps)
-    runMeta.current = { task: title, steps: [], active: true }
+    runMeta.current = { task: title, steps: [], active: true, failures: 0 }
     setMiniDismissed(false)
     setPage(0)
     setDrawer(false)
@@ -905,7 +1019,7 @@ function App({ status }: { status: Status }) {
           <span className="mini-title" data-tauri-drag-region>
             {targetName}
           </span>
-          {(busy || recording) && <span className="mini-timer">{elapsed}s</span>}
+          <MiniTimer active={busy || recording} resetKey={waiting + (recording ? 'r' : '')} />
           <button
             className="flat icon"
             title="展开主窗口"
@@ -1605,7 +1719,7 @@ function App({ status }: { status: Status }) {
                 </section>
               )}
 
-              {showPreview && connected && frame && (
+              {showPreview && connected && frame && frame.data && (
                 <section className="box stack" style={{ width: '100%' }}>
                   <div className="row split">
                     <h3>{frame.mimeType === 'text/plain' ? '控件预览' : '窗口预览'}</h3>
@@ -1615,7 +1729,7 @@ function App({ status }: { status: Status }) {
                         disabled={locked}
                         onClick={() =>
                           work('观察窗口', async (token) => {
-                            await observe(token)
+                            await observe(token, targetRef.current, globalMode, true)
                           })
                         }
                       >

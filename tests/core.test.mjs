@@ -13,6 +13,10 @@ import {
   context,
   decision,
   describe,
+  stepDelayMs,
+  selectReasoningEffort,
+  parseModelJson,
+  MAX_BATCH_ACTIONS,
 } from '../src/core.ts'
 
 const target = { name: 'Example', bundle: 'org.example.app' }
@@ -37,6 +41,7 @@ test('normalize window points and parse local instructions', () => {
 })
 test('allow exactly one model action or outcome', () => {
   assert.deepEqual(decision({ action: click, reason: '检查' }).action, click)
+  assert.deepEqual(decision({ action: click, reason: '检查' }).actions, [click])
   assert.equal(decision({ blocked: '不可见' }).blocked, '不可见')
   assert.equal(decision({ done: '已显示' }).done, '已显示')
   for (const item of [
@@ -46,6 +51,53 @@ test('allow exactly one model action or outcome', () => {
     { action: click },
   ])
     assert.throws(() => decision(item))
+})
+test('multi-action sequence protocol validates entire batch upfront', () => {
+  const batch = [click, { kind: 'type', text: 'TeachDesk' }, { kind: 'key', key: 'return' }]
+  const out = decision({ actions: batch, reason: '聚焦输入并提交', checkpoint: '已显示搜索结果' })
+  assert.deepEqual(out.actions, batch)
+  assert.deepEqual(out.action, click)
+  assert.equal(out.checkpoint, '已显示搜索结果')
+  // Reject mixed, empty, oversized (>MAX_BATCH_ACTIONS), or partially invalid batches
+  for (const bad of [
+    { actions: [], reason: '空' },
+    { actions: Array(MAX_BATCH_ACTIONS + 1).fill(click), reason: '超长' },
+    { action: click, actions: [click], reason: '冲突' },
+    { actions: [click, { kind: 'shell' }], reason: '含非法步骤' },
+    { actions: [click, { kind: 'click', x: 1000, y: 10 }], reason: '越界' },
+    { actions: batch, reason: '多字段', extra: true },
+  ]) {
+    assert.throws(() => decision(bad))
+  }
+})
+test('adaptive waiting replaces fixed 250ms with action-aware delays', () => {
+  assert.ok(stepDelayMs({ kind: 'type', text: 'abc' }, true) <= 40)
+  assert.ok(stepDelayMs({ kind: 'key', key: 'tab' }, true) <= 40)
+  assert.ok(stepDelayMs({ kind: 'key', key: 'return' }, false) > stepDelayMs({ kind: 'key', key: 'tab' }, false))
+  assert.ok(stepDelayMs(click, true) < 250)
+  assert.ok(stepDelayMs({ kind: 'switch', app: 'Edge' }, false) <= 200)
+})
+test('adaptive reasoning effort defaults to off and escalates on failure or stuck loops', () => {
+  assert.equal(selectReasoningEffort({ failures: 0, history: [], hasSkill: false }), 'off')
+  assert.equal(selectReasoningEffort({ failures: 0, history: [click], hasSkill: false }), 'off')
+  assert.equal(selectReasoningEffort({ failures: 1, history: [click], hasSkill: false }), 'low')
+  assert.equal(selectReasoningEffort({ failures: 0, history: [click, click], hasSkill: false }), 'low')
+  assert.equal(selectReasoningEffort({ failures: 2, history: [click], hasSkill: false }), 'high')
+  assert.equal(selectReasoningEffort({ failures: 0, history: [click, click, click], hasSkill: false }), 'high')
+})
+test('parseModelJson handles raw JSON, fenced JSON, valid DSML recovery and rejects fragments', () => {
+  assert.deepEqual(parseModelJson('{"done":"ok"}'), { done: 'ok' })
+  assert.deepEqual(parseModelJson('```json\n{"actions":[{"kind":"key","key":"tab"}],"reason":"切换"}\n```'), {
+    actions: [{ kind: 'key', key: 'tab' }],
+    reason: '切换',
+  })
+  const dsml = '<｜DSML｜invoke name="action"><｜DSML｜parameter name="kind":"click","x":986,"y":31}</｜DSML｜parameter>'
+  const recovered = parseModelJson(dsml)
+  assert.deepEqual(recovered.action, { kind: 'click', x: 986, y: 31 })
+  // Reject malformed / out-of-range DSML fragments
+  assert.throws(() => parseModelJson('<DSML>"kind":"click","x":1200,"y":31}'))
+  assert.throws(() => parseModelJson('<DSML>"kind":"shell","cmd":"rm -rf /"}'))
+  assert.throws(() => parseModelJson('plain text without json'))
 })
 test('reject unsupported inputs, extra fields and out-of-range steps', () => {
   for (const item of [
@@ -69,7 +121,17 @@ test('validate templates and bound input', () => {
 test('only approved skills for this app and relevant notes enter the model context', () => {
   const p = project('助手')
   p.knowledge = '添加一行\nREDACTED'
-  assert.deepEqual(context(p, '添加', target, [], skill).knowledge, ['添加一行'])
+  const ctx = context(p, '添加', target, [], skill, {
+    globalMode: true,
+    reasoningEffort: 'off',
+    windows: [
+      { pid: 1, id: 1, name: 'Edge', bundle: 'com.microsoft.edgemac', width: 1200, height: 800 },
+      { pid: 1, id: 2, name: 'Edge', bundle: 'com.microsoft.edgemac', width: 1200, height: 800 },
+    ],
+  })
+  assert.deepEqual(ctx.knowledge, ['添加一行'])
+  assert.equal(ctx.reasoningEffort, 'off')
+  assert.equal(ctx.availableWindows.length, 1)
   assert.throws(() => context(p, '添加', target, [], { ...skill, approved: false }))
   assert.throws(() => context(p, '添加', target, [], { ...skill, bundle: 'elsewhere' }))
 })

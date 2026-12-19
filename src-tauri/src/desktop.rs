@@ -136,6 +136,16 @@ impl Action {
             _ => Err("拒绝未知操作、越界坐标、控制字符或不支持的按键".into())
         }
     }
+    fn kind_name(&self) -> &'static str {
+        match self {
+            Action::Click { .. } => "click",
+            Action::Button { .. } => "button",
+            Action::Switch { .. } => "switch",
+            Action::Scroll { .. } => "scroll",
+            Action::Type { .. } => "type",
+            Action::Key { .. } => "key",
+        }
+    }
 }
 
 pub struct Session {
@@ -167,6 +177,7 @@ fn active(state: &Store, epoch: u64) -> Res<()> {
 }
 impl Session {
     fn open(state: &Store, epoch: u64) -> Res<Self> {
+        let span = perf::Span::start("desktop.session_open");
         let dir = tempfile::tempdir().map_err(ioerr)?;
         let profile = dir.path().join("profiles/cua-mcp");
         fs::create_dir_all(&profile).map_err(ioerr)?;
@@ -178,8 +189,8 @@ impl Session {
     connectTimeoutMs: 20000
     screenshotTarget: {{longEdge: 1440, maxBytes: 850000}}
     inputGap:
-      activate: {{quietForMs: 150, maxWaitMs: 600, events: keyboard}}
-      show: {{quietForMs: 150, maxWaitMs: 600, events: keyboard}}
+      activate: {{quietForMs: 100, maxWaitMs: 450, events: keyboard}}
+      show: {{quietForMs: 100, maxWaitMs: 450, events: keyboard}}
 ",
             platform::PROVIDER
         );
@@ -228,6 +239,7 @@ impl Session {
             state,
             epoch,
         )?;
+        span.finish(json!({"provider": platform::PROVIDER}));
         Ok(s)
     }
     fn send(&mut self, frame: Value) -> Res<()> {
@@ -250,7 +262,7 @@ impl Session {
             if Instant::now() > deadline {
                 return Err("DSH 桌面请求超时，已断开".into());
             }
-            let line = match self.rx.recv_timeout(Duration::from_millis(75)) {
+            let line = match self.rx.recv_timeout(Duration::from_millis(45)) {
                 Ok(l) => l,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => return Err("DSH 连接中断，请检查运行环境".into()),
@@ -426,7 +438,7 @@ impl Session {
             .cloned();
         if let Some(t) = matched {
             let sel = platform::selector(&t)?;
-            let activate_js = if cfg!(target_os = "macos") {
+            let activate_js = if cfg!(target_os = "macos") && !platform::foreground(&t) {
                 "try { await targetApp.activate(); } catch {}"
             } else {
                 ""
@@ -470,7 +482,7 @@ impl Session {
             for (let i = 0; i < 12; i++) {{
               ws = (await appObj.getWindows()).filter(w => w.isOnScreen);
               if (ws.length) break;
-              await new Promise(r => setTimeout(r, 200));
+              await new Promise(r => setTimeout(r, 150));
             }}
             if (!ws.length) throw Error("WINDOW_CHANGED");
             targetApp = appObj;
@@ -495,6 +507,48 @@ impl Session {
             });
         self.current_target = next_target.clone();
         Ok(json!({ "dispatched": true, "target": next_target }))
+    }
+    fn check_ready(
+        &mut self,
+        t: Option<&Target>,
+        project: &str,
+        state: &Store,
+        epoch: u64,
+    ) -> Res<Value> {
+        let span = perf::Span::start("desktop.check_ready");
+        let is_global = self.global.as_deref() == Some(project);
+        if !is_global {
+            let t = t.ok_or("请重新连接所选窗口")?;
+            if self.bound.as_ref() != Some(&(project.to_owned(), t.clone())) {
+                return Err("请重新连接所选窗口".into());
+            }
+            verify(t, project, state)?;
+        } else if self.current_target.is_none() {
+            return Ok(json!({"ready": false, "popupChanged": false, "foreground": false}));
+        }
+        let fg = self.current_target.as_ref().is_some_and(platform::foreground);
+        let code = r#"{
+            const wins = (await targetApp.getWindows()).filter(w => w.isOnScreen);
+            const mainWin = wins.find(w => w.windowId === surface.windowId);
+            if (!mainWin) {
+                inspect(JSON.stringify({ready: false, popupChanged: true}));
+            } else {
+                const mb = mainWin.bounds;
+                const overlaps = (a, b) => a && b && a.x < b.x + b.width + 120 && a.x + a.width + 120 > b.x && a.y < b.y + b.height + 120 && a.y + a.height + 120 > b.y;
+                const popups = wins.filter(w => w.windowId !== surface.windowId && w.bounds && w.bounds.width >= 40 && w.bounds.height >= 24 && overlaps(w.bounds, mb) && (!w.title || w.bounds.width * w.bounds.height < mb.width * mb.height * 0.5));
+                const hadPopup = activeSurface.windowId !== surface.windowId;
+                const popupChanged = (popups.length > 0) !== hadPopup || (hadPopup && !popups.some(p => p.windowId === activeSurface.windowId));
+                inspect(JSON.stringify({ready: true, popupChanged}));
+            }
+        }"#;
+        let mut res = self.call(code, false, state, epoch)?;
+        res["foreground"] = json!(fg);
+        span.finish(json!({
+            "ready": res["ready"],
+            "popupChanged": res["popupChanged"],
+            "foreground": fg
+        }));
+        Ok(res)
     }
     fn buttons(
         &mut self,
@@ -537,8 +591,12 @@ impl Session {
             verify(t, project, state)?;
         }
         if let Some(action) = op {
+            let span = perf::Span::start("desktop.execute");
+            let kind = action.kind_name();
             if let Action::Switch { app } = &action {
-                return self.switch_app(project, app, state, epoch);
+                let res = self.switch_app(project, app, state, epoch);
+                span.finish(json!({"kind": kind, "ok": res.is_ok()}));
+                return res;
             }
             if is_global && self.current_target.is_none() {
                 return Err("请先切换到目标应用窗口".into());
@@ -555,7 +613,10 @@ impl Session {
                     verify(t.unwrap(), project, state)?;
                 }
             }
-            let activate_js = if cfg!(target_os = "macos") {
+            // Skip redundant activate() on macOS when the target app is already frontmost,
+            // avoiding unnecessary DSH inputGap.activate stalls between rapid consecutive actions.
+            let already_front = self.current_target.as_ref().is_some_and(platform::foreground);
+            let activate_js = if cfg!(target_os = "macos") && !already_front {
                 "try { await targetApp.activate(); } catch {}"
             } else {
                 ""
@@ -569,21 +630,30 @@ impl Session {
                 activate_js,
                 expression
             );
-            let report = self.call(&code, false, state, epoch)?;
+            let report = self.call(&code, false, state, epoch);
+            span.finish(json!({
+                "kind": kind,
+                "alreadyFront": already_front,
+                "ok": report.as_ref().is_ok_and(|r| r["dispatched"] == true)
+            }));
+            let report = report?;
             if report["dispatched"] != true {
                 return Err("DSH 未派发此操作".into());
             }
             return Ok(report);
         }
+        let span = perf::Span::start("desktop.observe");
         if is_global && self.current_target.is_none() {
             let list: Vec<String> = visible()?
                 .into_iter()
                 .map(|w| format!("- {} ({}, {}x{})", w.name, w.bundle, w.width, w.height))
                 .collect();
-            return Ok(json!({
+            let out = json!({
                 "mimeType": "text/plain",
                 "data": format!("Global auto mode active. No window focused yet. Call switch first.\nOpen windows:\n{}", list.join("\n"))
-            }));
+            });
+            span.finish(json!({"mode": "global_list", "windows": list.len()}));
+            return Ok(out);
         }
         let pick_surface = r#"const wins = (await targetApp.getWindows()).filter(w => w.isOnScreen);
             const mainWin = wins.find(w => w.windowId === surface.windowId);
@@ -654,7 +724,7 @@ impl Session {
                     activeSurface = surface;
                     shot = await surface.getScreenshot();
                   }} else {{
-                    await new Promise(r => setTimeout(r, 200));
+                    await new Promise(r => setTimeout(r, 150));
                     shot = await surface.getScreenshot();
                   }}
                 }}
@@ -663,7 +733,7 @@ impl Session {
             );
             self.call(&code, false, state, epoch)
         };
-        match obs {
+        let out = match obs {
             Ok(v) => Ok(v),
             Err(e) if is_global && e.contains("WINDOW_CHANGED") => {
                 self.current_target = None;
@@ -677,7 +747,17 @@ impl Session {
                 }))
             }
             Err(e) => Err(e),
+        };
+        if let Ok(ref v) = out {
+            span.finish(json!({
+                "mimeType": v["mimeType"],
+                "bytes": v["data"].as_str().map_or(0, str::len),
+                "hasHints": v["hints"].as_str().is_some_and(|s| !s.is_empty())
+            }));
+        } else {
+            span.finish(json!({"ok": false}));
         }
+        out
     }
 }
 
@@ -688,6 +768,7 @@ pub async fn desktop(
     project: String,
     target: Option<Target>,
     action: Option<Action>,
+    include_image: Option<bool>,
 ) -> Res<Value> {
     main_only(&window)?;
     let app = window.app_handle().clone();
@@ -719,7 +800,7 @@ pub async fn desktop(
                 action.as_ref().ok_or("缺少动作")?.encode()?;
                 None
             }
-            "observe" | "buttons" => None,
+            "observe" | "buttons" | "check_ready" => None,
             _ => return Err("未知请求".into()),
         };
         if let Some(summary) = text {
@@ -748,10 +829,12 @@ pub async fn desktop(
         active(&state, epoch)?;
         if op == "disconnect" {
             connection.take();
+            state.observation.lock().unwrap().take();
             return Ok(Value::Null);
         }
         if op == "connect" || op == "connect_global" || op == "check" {
             connection.take();
+            state.observation.lock().unwrap().take();
             let mut session = Session::open(&state, epoch)?;
             if op == "check" {
                 return session.check(&state, epoch);
@@ -769,6 +852,12 @@ pub async fn desktop(
             let rows = session.buttons(target.as_ref(), &project, &state, epoch)?;
             return Ok(json!(rows));
         }
+        if op == "check_ready" {
+            return session.check_ready(target.as_ref(), &project, &state, epoch);
+        }
+        if op == "execute" {
+            state.observation.lock().unwrap().take();
+        }
         let result = session.apply(
             target.as_ref(),
             &project,
@@ -779,6 +868,47 @@ pub async fn desktop(
         if let Err(ref msg) = result {
             if msg.contains("超时") || msg.contains("连接中断") || msg.contains("MCP 请求失败") {
                 connection.take();
+                state.observation.lock().unwrap().take();
+            }
+        }
+        if op == "observe" {
+            if let Ok(ref raw) = result {
+                let mime = raw["mimeType"].as_str().unwrap_or("").to_owned();
+                let data = raw["data"].as_str().unwrap_or("").to_owned();
+                let hints = raw["hints"].as_str().map(ToOwned::to_owned);
+                let hint_count = hints
+                    .as_ref()
+                    .map_or(0, |h| h.lines().count().saturating_sub(1));
+                let bytes = data.len();
+                let obs_id = uuid::Uuid::new_v4().to_string();
+                *state.observation.lock().unwrap() = Some(CachedObservation {
+                    id: obs_id.clone(),
+                    project: project.clone(),
+                    epoch,
+                    mime_type: mime.clone(),
+                    data: data.clone(),
+                    hints: hints.clone(),
+                });
+                let send_inline = include_image == Some(true) || mime == "text/plain";
+                if send_inline {
+                    let mut out = json!({
+                        "observationId": obs_id,
+                        "mimeType": mime,
+                        "data": data,
+                        "bytes": bytes,
+                        "hintCount": hint_count
+                    });
+                    if let Some(h) = hints {
+                        out["hints"] = json!(h);
+                    }
+                    return Ok(out);
+                }
+                return Ok(json!({
+                    "observationId": obs_id,
+                    "mimeType": mime,
+                    "bytes": bytes,
+                    "hintCount": hint_count
+                }));
             }
         }
         result
@@ -887,6 +1017,7 @@ fn dsh_permissions() {
         shortcuts: false,
         key: Mutex::new(String::new()),
         connection: Mutex::new(None),
+        observation: Mutex::new(None),
         saved_bounds: Mutex::new(None),
     };
     let mut session = Session::open(&state, 0).unwrap();
@@ -925,6 +1056,7 @@ fn disposable_window() {
         shortcuts: false,
         key: Mutex::new(String::new()),
         connection: Mutex::new(None),
+        observation: Mutex::new(None),
         saved_bounds: Mutex::new(None),
     };
     let ws = json!({"current":"test","projects":[{"id":"test","allowed":target.bundle}]});
@@ -974,7 +1106,7 @@ fn disposable_window() {
             .apply(Some(target), "test", Some(step), &state, 0)
             .unwrap();
         assert_eq!(result["dispatched"], true);
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(120));
     }
     #[cfg(target_os = "macos")]
     {
@@ -992,7 +1124,7 @@ fn disposable_window() {
             )
         };
         assert_eq!(press(&mut session).unwrap()["dispatched"], true);
-        thread::sleep(Duration::from_millis(350));
+        thread::sleep(Duration::from_millis(200));
         assert!(press(&mut session).unwrap_err().contains("唯一"));
         println!("Verified named button moved from {before} to {moved}, missing button rejected");
     }

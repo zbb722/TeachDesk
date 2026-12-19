@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod buttons;
 mod desktop;
+mod perf;
 mod planner;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -22,11 +23,20 @@ struct SavedBounds {
     size: tauri::PhysicalSize<u32>,
     maximized: bool,
 }
+pub struct CachedObservation {
+    pub id: String,
+    pub project: String,
+    pub epoch: u64,
+    pub mime_type: String,
+    pub data: String,
+    pub hints: Option<String>,
+}
 struct Store {
     db: Mutex<Connection>,
     stop: AtomicU64,
     shortcuts: bool,
     connection: Mutex<Option<desktop::Session>>,
+    observation: Mutex<Option<CachedObservation>>,
     key: Mutex<String>,
     saved_bounds: Mutex<Option<SavedBounds>>,
 }
@@ -114,6 +124,29 @@ fn save(window: WebviewWindow, state: State<Store>, doc: String) -> Res<()> {
     Ok(())
 }
 #[tauri::command]
+fn preview_observation(
+    window: WebviewWindow,
+    state: State<Store>,
+    observation_id: String,
+) -> Res<Value> {
+    main_only(&window)?;
+    let epoch = state.stop.load(Ordering::SeqCst);
+    let guard = state.observation.lock().unwrap();
+    let Some(obs) = guard.as_ref() else {
+        return Err("暂无可预览的窗口画面".into());
+    };
+    if obs.id != observation_id || obs.epoch != epoch {
+        return Err("窗口画面已过期，请刷新".into());
+    }
+    Ok(json!({
+        "observationId": obs.id,
+        "mimeType": obs.mime_type,
+        "data": obs.data,
+        "hints": obs.hints,
+        "bytes": obs.data.len()
+    }))
+}
+#[tauri::command]
 fn quick_task(window: WebviewWindow, text: String) -> Res<()> {
     if window.label() != "quick" || text.len() > 8000 {
         return Err("输入无效".into());
@@ -198,6 +231,9 @@ fn cancel(state: State<Store>) {
     state.stop.fetch_add(1, Ordering::SeqCst);
     desktop::stop_recording();
     planner::reset();
+    if let Ok(mut obs) = state.observation.try_lock() {
+        obs.take();
+    }
     if let Ok(mut s) = state.connection.try_lock() {
         s.take();
     }
@@ -263,6 +299,7 @@ fn main() {
                 shortcuts,
                 key: Mutex::new(saved_key),
                 connection: Mutex::new(None),
+                observation: Mutex::new(None),
                 saved_bounds: Mutex::new(None),
             });
             let quick_win =
@@ -295,6 +332,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load,
             save,
+            preview_observation,
             export_copy,
             show_quick,
             quick_task,

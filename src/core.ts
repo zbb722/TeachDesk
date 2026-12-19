@@ -7,7 +7,14 @@ export type Target = {
   height: number
   icon?: string
 }
-export type Frame = { data: string; mimeType: string; hints?: string }
+export type Frame = {
+  observationId?: string
+  data?: string
+  mimeType: string
+  hints?: string
+  bytes?: number
+  hintCount?: number
+}
 export type ButtonHint = { name: string; rect: [number, number, number, number] }
 export type Step =
   | { kind: 'button'; name: string }
@@ -16,6 +23,7 @@ export type Step =
   | { kind: 'type'; text: string }
   | { kind: 'key'; key: string }
   | { kind: 'switch'; app: string }
+export type ReasoningEffort = 'off' | 'low' | 'high'
 export type Skill = {
   id: string
   name: string
@@ -52,6 +60,7 @@ export type Project = {
 }
 export type Workspace = { current: string; projects: Project[] }
 export const keys = ['tab', 'return', 'escape', 'space', 'up', 'down', 'left', 'right']
+export const MAX_BATCH_ACTIONS = 5
 export const uid = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
 export function project(name: string): Project {
@@ -149,6 +158,44 @@ export function describe(step: Step, redact = false) {
       )
   }
 }
+export function stepDelayMs(step: Step, hasNextInBatch = false): number {
+  switch (step.kind) {
+    case 'type':
+      return hasNextInBatch ? 25 : 40
+    case 'key':
+      return step.key === 'return' ? (hasNextInBatch ? 95 : 120) : hasNextInBatch ? 25 : 40
+    case 'scroll':
+      return hasNextInBatch ? 60 : 80
+    case 'click':
+    case 'button':
+      return hasNextInBatch ? 85 : 120
+    case 'switch':
+      return 180
+  }
+}
+export function selectReasoningEffort(opts: {
+  failures?: number
+  history: Step[]
+  hasSkill?: boolean
+}): ReasoningEffort {
+  const failures = opts.failures ?? 0
+  if (failures >= 2) return 'high'
+  const h = opts.history
+  if (h.length >= 3) {
+    const a = JSON.stringify(h[h.length - 1])
+    const b = JSON.stringify(h[h.length - 2])
+    const c = JSON.stringify(h[h.length - 3])
+    if (a === b && b === c) return 'high'
+  }
+  if (failures === 1) return 'low'
+  if (h.length >= 2) {
+    const a = JSON.stringify(h[h.length - 1])
+    const b = JSON.stringify(h[h.length - 2])
+    if (a === b) return 'low'
+  }
+  if (!opts.hasSkill && h.length >= 6) return 'low'
+  return 'off'
+}
 // A recording hint is advisory. Persist a label only after explicit selection.
 export function suggestButton(step: Step, buttons: ButtonHint[]) {
   if (step.kind !== 'click') return
@@ -179,17 +226,84 @@ export function localTask(text: string): Step {
     '本地指令支持「点击按钮 确定」「点击 500,500」「输入 测试」「按 tab」「向下滚动 3 行」。自然语言任务请选择 DeepSeek Flash。',
   )
 }
-export type Decision = { action: Step; reason: string } | { done: string } | { blocked: string }
+export type Decision =
+  | { action: Step; actions: Step[]; reason: string; checkpoint?: string }
+  | { done: string }
+  | { blocked: string }
 export function decision(input: unknown): Decision {
-  if (!input || typeof input !== 'object') throw Error('无法识别模型返回')
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('无法识别模型返回')
   const v = input as Record<string, unknown>
-  if (Object.keys(v).length === 1) {
+  const keysList = Object.keys(v)
+  if (keysList.length === 1) {
     if (v.done) return { done: checkText(v.done, 500) }
     if (v.blocked) return { blocked: checkText(v.blocked, 500) }
   }
-  if (v.action && Object.keys(v).every((k) => k === 'action' || k === 'reason'))
-    return { action: validate([v.action])[0], reason: checkText(v.reason, 500) }
-  throw Error('需要模型返回唯一动作或明确的结束状态')
+  const hasAction = 'action' in v && v.action !== undefined
+  const hasActions = 'actions' in v && v.actions !== undefined
+  if (hasAction && hasActions) throw Error('模型不能同时返回 action 和 actions')
+  if (hasAction && keysList.every((k) => k === 'action' || k === 'reason' || k === 'checkpoint')) {
+    const step = validate([v.action])[0]
+    const reason = checkText(v.reason, 500)
+    const checkpoint = v.checkpoint !== undefined ? checkText(v.checkpoint, 200) : undefined
+    return { action: step, actions: [step], reason, ...(checkpoint ? { checkpoint } : {}) }
+  }
+  if (hasActions && keysList.every((k) => k === 'actions' || k === 'reason' || k === 'checkpoint')) {
+    if (!Array.isArray(v.actions) || v.actions.length < 1 || v.actions.length > MAX_BATCH_ACTIONS)
+      throw Error(`动作序列必须包含 1–${MAX_BATCH_ACTIONS} 个有效步骤`)
+    const steps = validate(v.actions)
+    const reason = checkText(v.reason, 500)
+    const checkpoint = v.checkpoint !== undefined ? checkText(v.checkpoint, 200) : undefined
+    return { action: steps[0], actions: steps, reason, ...(checkpoint ? { checkpoint } : {}) }
+  }
+  throw Error('需要模型返回有效动作或明确的结束状态')
+}
+export function parseModelJson(raw: string): unknown {
+  const trimmed = raw.trim()
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  const candidate = (fenced ? fenced[1] : trimmed).trim()
+  try {
+    return JSON.parse(candidate)
+  } catch {
+    let depth = 0
+    let start = -1
+    let inStr = false
+    let esc = false
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i]
+      if (inStr) {
+        if (esc) esc = false
+        else if (ch === '\\') esc = true
+        else if (ch === '"') inStr = false
+        continue
+      }
+      if (ch === '"') inStr = true
+      else if (ch === '{') {
+        if (depth === 0) start = i
+        depth++
+      } else if (ch === '}' && depth > 0) {
+        depth--
+        if (depth === 0 && start >= 0) {
+          try {
+            return JSON.parse(trimmed.slice(start, i + 1))
+          } catch {
+            start = -1
+          }
+        }
+      }
+    }
+    if (/DSML/i.test(trimmed)) {
+      const dsmlAction = trimmed.match(/"kind"\s*:\s*"(?:click|scroll|type|key|button|switch)"[^}<]*/)
+      if (dsmlAction) {
+        try {
+          const parsed = JSON.parse('{' + dsmlAction[0].replace(/,\s*$/, '') + '}')
+          const [validAction] = validate([parsed])
+          const reasonMatch = trimmed.match(/"reason"\s*:\s*"([^"\\]{1,200})"/)
+          return { action: validAction, reason: reasonMatch?.[1] || '继续执行下一步' }
+        } catch {}
+      }
+    }
+    throw Error('模型未返回有效 JSON：' + trimmed.slice(0, 120))
+  }
 }
 export function context(
   p: Project,
@@ -197,7 +311,12 @@ export function context(
   target: Target | undefined,
   completed: Step[],
   skill?: Skill,
-  opts?: { globalMode?: boolean; windows?: Target[]; priorTurns?: { task: string; summary: string }[] },
+  opts?: {
+    globalMode?: boolean
+    windows?: Target[]
+    priorTurns?: { task: string; summary: string }[]
+    reasoningEffort?: ReasoningEffort
+  },
 ) {
   const words = task.toLowerCase().match(/[a-z0-9_]+|[\u4e00-\u9fff]/g) ?? []
   const knowledge = p.knowledge
@@ -209,22 +328,33 @@ export function context(
     .map((s) => s.line.slice(0, 400))
   if (skill && (!skill.approved || (skill.bundle !== '*' && (!target || skill.bundle !== target.bundle))))
     throw Error('技能未审核或与目标应用不符')
+  const seenWins = new Set<string>()
+  const compactWins = (opts?.windows ?? [])
+    .filter((w) => {
+      const k = `${w.bundle}|${w.name}`
+      if (seenWins.has(k)) return false
+      seenWins.add(k)
+      return true
+    })
+    .slice(0, 25)
+    .map((w) => ({
+      name: w.name,
+      bundle: w.bundle,
+      width: w.width,
+      height: w.height,
+    }))
   return {
     task,
     application: target ? target.name : '未绑定窗口（全局自动模式）',
     prompt: p.prompt,
     knowledge,
-    completed,
-    ...(opts?.priorTurns?.length ? { conversationHistory: opts.priorTurns } : {}),
+    completed: completed.slice(-12),
+    ...(opts?.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+    ...(opts?.priorTurns?.length ? { conversationHistory: opts.priorTurns.slice(-3) } : {}),
     ...(opts?.globalMode
       ? {
           globalMode: true,
-          availableWindows: (opts.windows ?? []).map((w) => ({
-            name: w.name,
-            bundle: w.bundle,
-            width: w.width,
-            height: w.height,
-          })),
+          availableWindows: compactWins,
         }
       : {}),
     demonstration: skill

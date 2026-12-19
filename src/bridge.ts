@@ -6,6 +6,7 @@ import {
   pack,
   project,
   unpack,
+  parseModelJson,
   type Workspace,
   type Skill,
   type Project,
@@ -40,15 +41,53 @@ export async function load() {
   return { ...info, data }
 }
 let writes = Promise.resolve()
-export function save(ws: Workspace) {
-  const doc = JSON.stringify(ws)
+let pendingDoc: string | null = null
+let saveTimer: ReturnType<typeof setTimeout> | null = null
+
+function commitDoc(doc: string) {
   writes = writes
     .catch(() => {})
     .then(() => (native ? invoke<void>('save', { doc }) : localStorage.setItem(key, doc)))
   return writes
 }
+
+export function flushSave() {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
+  if (pendingDoc !== null) {
+    const doc = pendingDoc
+    pendingDoc = null
+    return commitDoc(doc)
+  }
+  return writes
+}
+
+export function save(ws: Workspace, debounceMs = 0) {
+  const doc = JSON.stringify(ws)
+  if (debounceMs <= 0) {
+    pendingDoc = null
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer)
+      saveTimer = null
+    }
+    return commitDoc(doc)
+  }
+  pendingDoc = doc
+  if (saveTimer !== null) clearTimeout(saveTimer)
+  return new Promise<void>((resolve, reject) => {
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      const latest = pendingDoc
+      pendingDoc = null
+      if (latest === null) return resolve()
+      commitDoc(latest).then(resolve, reject)
+    }, debounceMs)
+  })
+}
 export async function exportCopy(kind: 'project' | 'skill', body: string) {
-  await writes
+  await flushSave()
   if (native) return invoke<boolean>('export_copy', { kind, body })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(new Blob([body], { type: 'application/octet-stream' }))
@@ -80,65 +119,42 @@ export const stop = () => {
 export const revealHelper = () => invoke<void>('reveal_helper')
 export const setKey = (value: string) => invoke<boolean>('set_key', { value })
 export const windows = () => (native ? invoke<Target[]>('windows') : Promise.resolve([]))
-export async function desktop<T>(op: string, project: string, target?: Target, action?: Step) {
-  await writes
-  return invoke<T>('desktop', { op, project, target: target ?? null, action: action ?? null })
+export async function desktop<T>(
+  op: string,
+  project: string,
+  target?: Target,
+  action?: Step,
+  includeImage?: boolean,
+) {
+  if (op === 'connect' || op === 'connect_global' || op === 'buttons') {
+    await flushSave()
+  }
+  return invoke<T>('desktop', {
+    op,
+    project,
+    target: target ?? null,
+    action: action ?? null,
+    ...(includeImage !== undefined ? { includeImage } : {}),
+  })
 }
+export const previewObservation = (observationId: string) =>
+  invoke<Frame>('preview_observation', { observationId })
 export async function activate(project: string, target: Target) {
-  await writes
+  await flushSave()
   return invoke<void>('activate', { project, target })
 }
 export async function record(project: string, target: Target | undefined, op: string) {
-  if (op === 'start') await writes
+  if (op === 'start') await flushSave()
   return invoke<Step[]>('record', { project, target: target ?? null, op })
 }
-function parseModelJson(raw: string) {
-  const trimmed = raw.trim()
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  const candidate = (fenced ? fenced[1] : trimmed).trim()
-  try {
-    return JSON.parse(candidate)
-  } catch {
-    let depth = 0
-    let start = -1
-    let inStr = false
-    let esc = false
-    for (let i = 0; i < trimmed.length; i++) {
-      const ch = trimmed[i]
-      if (inStr) {
-        if (esc) esc = false
-        else if (ch === '\\') esc = true
-        else if (ch === '"') inStr = false
-        continue
-      }
-      if (ch === '"') inStr = true
-      else if (ch === '{') {
-        if (depth === 0) start = i
-        depth++
-      } else if (ch === '}' && depth > 0) {
-        depth--
-        if (depth === 0 && start >= 0) {
-          try {
-            return JSON.parse(trimmed.slice(start, i + 1))
-          } catch {
-            start = -1
-          }
-        }
-      }
-    }
-    const dsmlAction = trimmed.match(/"kind"\s*:\s*"[^"]+"[^}<]*/)
-    if (dsmlAction) {
-      try {
-        const action = JSON.parse('{' + dsmlAction[0].replace(/,\s*$/, '') + '}')
-        const reasonMatch = trimmed.match(/"reason"\s*:\s*"([^"]+)"/)
-        return { action, reason: reasonMatch?.[1] || '继续执行下一步' }
-      } catch {}
-    }
-    throw Error('模型未返回有效 JSON：' + trimmed.slice(0, 120))
-  }
-}
+export { parseModelJson }
 export async function plan(input: unknown, image: Frame) {
-  const result = await invoke<string>('plan', { payload: JSON.stringify(input), image })
+  // Zero-copy IPC: send only observationId when available instead of re-serializing ~850KB Base64.
+  const imageArg =
+    image.observationId && image.mimeType !== 'text/plain'
+      ? { observationId: image.observationId, mimeType: image.mimeType }
+      : image
+  const result = await invoke<string>('plan', { payload: JSON.stringify(input), image: imageArg })
   return parseModelJson(result)
 }
 export function on<T>(name: string, fn: (data: T) => void) {
