@@ -26,7 +26,11 @@ impl Span {
     pub fn start(name: &'static str) -> Self {
         Self {
             name,
-            start: if enabled() { Some(Instant::now()) } else { None },
+            start: if enabled() {
+                Some(Instant::now())
+            } else {
+                None
+            },
         }
     }
 

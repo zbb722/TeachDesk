@@ -49,6 +49,7 @@ import {
   point,
   suggestButton,
   stepDelayMs,
+  MAX_TASK_ACTIONS,
   selectReasoningEffort,
   type ButtonHint,
   type Target,
@@ -73,6 +74,7 @@ type Job = {
   steps: Step[]
   history: Step[]
   reason: string
+  checkpoint?: string
   ai: boolean
   paused: boolean
 }
@@ -295,12 +297,17 @@ function App({ status }: { status: Status }) {
     void api.setCompactMode(shouldCompact)
   }, [shouldCompact])
 
+  const showingTarget = !job?.paused && (!!job || activeRun)
+  useEffect(() => {
+    if (api.native) void api.setHighlight(showingTarget).catch(() => {})
+  }, [showingTarget])
+
   // On-demand preview hydration when user toggles "查看窗口预览" on for a zero-copy observation.
   useEffect(() => {
     if (!showPreview || !frame?.observationId || frame.data) return
     let live = true
     api
-      .previewObservation(frame.observationId)
+      .previewObservation(frame.observationId, p.id)
       .then((hydrated) => {
         if (live) setFrame(hydrated)
       })
@@ -308,7 +315,7 @@ function App({ status }: { status: Status }) {
     return () => {
       live = false
     }
-  }, [showPreview, frame?.observationId, frame?.data])
+  }, [showPreview, frame?.observationId, frame?.data, p.id])
 
   const refresh = () =>
     api
@@ -482,7 +489,7 @@ function App({ status }: { status: Status }) {
     setMiniDismissed(false)
     seq.current++
     if (runMeta.current.active) {
-      recordTurn(runMeta.current.task, job?.history ?? runMeta.current.steps, 'stopped', '已手动停止')
+      recordTurn(runMeta.current.task, runMeta.current.steps, 'stopped', '已手动停止')
       runMeta.current = { task: '', steps: [], active: false, failures: 0 }
     }
     if (recording) {
@@ -606,6 +613,7 @@ function App({ status }: { status: Status }) {
       isGlobal ? undefined : t,
       undefined,
       withImage,
+      runMeta.current.active,
     )
     if (id !== seq.current) throw Error('已停止')
     endPerf({
@@ -681,6 +689,7 @@ function App({ status }: { status: Status }) {
   }
 
   async function dispatchStep(token: number, currentJob: Job, continuous: boolean): Promise<void> {
+    if (token !== seq.current || !runMeta.current.active) return
     const step = currentJob.steps[0]
     const remaining = currentJob.steps.slice(1)
     const hasMore = remaining.length > 0
@@ -694,7 +703,9 @@ function App({ status }: { status: Status }) {
     )
     endExec({ kind: step.kind, ai: currentJob.ai, remaining: remaining.length })
     if (token !== seq.current) return
-    if (step.kind === 'switch' && res?.target) {
+    if (res?.dispatched !== true) throw Error('操作未派发，已停止执行')
+    if (step.kind === 'switch') {
+      if (!res.target) throw Error('未识别目标窗口，已停止执行')
       setTarget(res.target)
     }
     const activeName = targetRef.current?.name || '全局模式'
@@ -709,57 +720,37 @@ function App({ status }: { status: Status }) {
     endWait({ kind: step.kind, delayMs: delay })
     if (token !== seq.current) return
 
-    // Fast path for remaining steps inside a validated batch (AI multi-action or local skill):
-    // run a lightweight precondition check (no screenshot/AX dump) instead of full observe + LLM call.
-    if (hasMore && step.kind !== 'switch') {
-      let batchValid = true
-      if (api.native && targetRef.current) {
-        try {
-          const check = await api.desktop<ReadyCheck>(
-            'check_ready',
-            p.id,
-            globalMode ? undefined : targetRef.current,
-          )
-          if (token !== seq.current) return
-          if (check && (check.ready === false || check.popupChanged === true)) {
-            batchValid = false
-          }
-        } catch {
-          batchValid = false
-        }
-      }
-      if (batchValid) {
-        const nextJob: Job = { ...currentJob, steps: remaining, history }
+    if (hasMore) {
+      if (!targetRef.current) throw Error('目标窗口已断开，已停止执行')
+      const check = await api.desktop<ReadyCheck>(
+        'check_ready', p.id, globalMode ? undefined : targetRef.current,
+      )
+      if (token !== seq.current) return
+      if (check?.ready !== true || check.foreground !== true)
+        throw Error('目标窗口已变化或失焦，已停止执行')
+      if (check.popupChanged === false) {
+        const nextJob = { ...currentJob, steps: remaining, history }
         setJob(nextJob)
-        if (continuous) {
-          await dispatchStep(token, nextJob, true)
-        }
+        if (continuous) await dispatchStep(token, nextJob, true)
         return
       }
-      runMeta.current.failures += 1
+      if (!currentJob.ai) throw Error('弹窗已变化，已停止技能回放')
+      runMeta.current.failures++
+    } else {
+      runMeta.current.failures = 0
     }
 
-    // If an AI job has finished its batch (or a precondition changed / switch occurred), re-observe and plan.
     if (currentJob.ai) {
       setWaiting('正在观察窗口…')
       const shot = await observe(token)
-      await think(token, currentJob.title, history, shot, continuous)
-      return
-    }
-
-    // Local skill replay: zero-model fast path. If more steps remain after a switch, continue directly.
-    if (hasMore) {
-      const nextJob: Job = { ...currentJob, steps: remaining, history }
-      setJob(nextJob)
-      if (continuous) {
-        await dispatchStep(token, nextJob, true)
-      }
+      await think(token, currentJob.title, history, shot, continuous, hasMore ? undefined : currentJob.checkpoint)
       return
     }
 
     // Skill replay completed: refresh preview only if user currently has preview panel open.
     if (showPreviewRef.current) {
       await observe(token).catch(() => {})
+      if (token !== seq.current) return
     }
     const summary = '已派发 ' + history.length + ' 步，请核对结果'
     recordTurn(currentJob.title, history, 'done', summary)
@@ -775,9 +766,11 @@ function App({ status }: { status: Status }) {
     history: Step[],
     shot: Frame,
     continuous = false,
+    checkpoint?: string,
   ): Promise<void> {
-    if (history.length >= 16) {
-      const summary = '已达到 16 步上限，请检查目标窗口后继续。'
+    if (token !== seq.current) return
+    if (history.length >= MAX_TASK_ACTIONS) {
+      const summary = '已达到 ' + MAX_TASK_ACTIONS + ' 步上限，请检查目标窗口后继续。'
       recordTurn(title, history, 'stopped', summary)
       runMeta.current = { task: '', steps: [], active: false, failures: 0 }
       setDone(summary)
@@ -788,6 +781,7 @@ function App({ status }: { status: Status }) {
     setWaiting('正在判断下一步…')
     const needWins = globalMode && (!history.length || !targetRef.current || history[history.length - 1]?.kind === 'switch')
     const liveWins = needWins ? await api.windows().catch(() => choices) : globalMode ? choices : undefined
+    if (token !== seq.current) return
     if (needWins && liveWins) setChoices(liveWins)
     const priorTurns = (threads.find((t) => t.id === threadIdRef.current)?.turns ?? [])
       .slice(-3)
@@ -804,8 +798,10 @@ function App({ status }: { status: Status }) {
         windows: liveWins,
         priorTurns,
         reasoningEffort,
+        checkpoint,
       }),
       shot,
+      p.id,
     )
     if (token !== seq.current) return
     const response = decision(raw)
@@ -813,11 +809,11 @@ function App({ status }: { status: Status }) {
       effort: reasoningEffort,
       batchSize: 'actions' in response ? response.actions.length : 0,
     })
-    runMeta.current.failures = 0
     if ('actions' in response) {
       const nextJob: Job = {
         title,
-        steps: response.actions,
+        steps: response.actions.slice(0, MAX_TASK_ACTIONS - history.length),
+        checkpoint: response.checkpoint,
         reason: response.reason,
         ai: true,
         history,
@@ -881,8 +877,8 @@ function App({ status }: { status: Status }) {
     }
   }
 
-  function queue(title: string, steps: Step[]) {
-    if (!connected || (!globalMode && !target)) throw Error('请先在左上角连接目标窗口或开启全局模式')
+  function queue(title: string, steps: Step[], ready = connected) {
+    if (!ready || (!globalMode && !target)) throw Error('请先在左上角连接目标窗口或开启全局模式')
     const safe = validate(steps)
     runMeta.current = { task: title, steps: [], active: true, failures: 0 }
     setMiniDismissed(false)
@@ -1887,7 +1883,7 @@ function App({ status }: { status: Status }) {
                       if (seq.current !== token) return
                       setTarget(undefined)
                       setConnected(true)
-                      queue(s.name, steps)
+                      queue(s.name, steps, true)
                     })
                     return
                   }

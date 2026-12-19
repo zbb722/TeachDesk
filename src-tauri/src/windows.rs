@@ -324,3 +324,23 @@ fn same_filename_does_not_share_grants() {
     assert_ne!(identity(r"C:\A\app.exe"), identity(r"C:\B\app.exe"));
     assert!(!identity(r"C:\Users\private\app.exe").contains("private"));
 }
+
+#[path = "outline.rs"]
+mod outline;
+pub(super) use outline::highlight;
+
+pub(super) fn focused(t: &Target, popup: u32) -> bool {
+    let mut pid = 0;
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == t.pid as u32 && (hwnd == handle(t) || hwnd as usize == popup as usize)
+    }
+}
+pub(super) fn desk_front() -> bool {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+    }
+    pid == std::process::id()
+}

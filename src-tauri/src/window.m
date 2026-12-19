@@ -156,3 +156,120 @@ bool td_activate(int pid) {
     return eligible(app) && (app.active || [app activateWithOptions:0]);
 }
 int td_front(void) {return [NSWorkspace sharedWorkspace].frontmostApplication.processIdentifier;}
+
+// The cue lives above the target, outside the captured window and the input path.
+@interface TDOutline : NSView
+@property NSPoint point;
+@property NSTimeInterval until;
+@end
+
+@implementation TDOutline
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirty {
+    NSRectFillUsingOperation(dirty, NSCompositingOperationClear);
+    NSColor *accent = [NSColor colorWithSRGBRed:0.03 green:0.69 blue:0.82 alpha:1];
+    NSBezierPath *edge = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1.5, 1.5)
+                                                      xRadius:10 yRadius:10];
+    for (int pass = 0; pass < 2; pass++) {
+        [(pass ? accent : [NSColor colorWithWhite:1 alpha:0.65]) setStroke];
+        edge.lineWidth = pass ? 2 : 3;
+        [edge stroke];
+    }
+    if (!self.until) return;
+    NSPoint p = NSMakePoint(self.point.x * NSWidth(self.bounds), self.point.y * NSHeight(self.bounds));
+    NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(p.x-12, p.y-12, 24, 24)];
+    [[accent colorWithAlphaComponent:0.18] setFill];
+    [ring fill];
+    [NSColor.whiteColor setStroke];
+    ring.lineWidth = 4;
+    [ring stroke];
+    [accent setStroke];
+    ring.lineWidth = 2;
+    [ring stroke];
+    [accent setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(p.x-3, p.y-3, 6, 6)] fill];
+}
+@end
+
+static NSPanel *tdPanel;
+static NSTimer *tracking;
+static int owner;
+static CGWindowID tracked;
+
+static void refreshOutline(void) {
+    NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, tracked));
+    NSDictionary *w = rows.firstObject;
+    CGRect r;
+    if ([w[(id)kCGWindowOwnerPID] intValue] != owner || ![w[(id)kCGWindowIsOnscreen] boolValue] ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r) ||
+        CGRectIsEmpty(r)) {
+        [tdPanel orderOut:nil];
+        [tracking invalidate];
+        tracking = nil;
+        return;
+    }
+    int front = td_front();
+    if (front != owner && front != getpid()) {
+        if (tdPanel.visible) [tdPanel orderOut:nil];
+        return;
+    }
+    r.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - CGRectGetMaxY(r);
+    if (!NSEqualRects(tdPanel.frame, r)) [tdPanel setFrame:r display:YES];
+    TDOutline *view = (TDOutline *)tdPanel.contentView;
+    if (view.until && NSProcessInfo.processInfo.systemUptime >= view.until) {
+        view.until = 0;
+        view.needsDisplay = YES;
+    }
+    if (!tdPanel.visible) [tdPanel orderFrontRegardless];
+}
+
+void td_highlight(int pid, unsigned wid, int x, int y) {
+    if (!wid) {
+        [tracking invalidate];
+        tracking = nil;
+        [tdPanel orderOut:nil];
+        tracked = 0;
+        return;
+    }
+    if (!tdPanel) {
+        tdPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,1,1)
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        tdPanel.opaque = NO;
+        tdPanel.backgroundColor = NSColor.clearColor;
+        tdPanel.hasShadow = NO;
+        tdPanel.ignoresMouseEvents = YES;
+        tdPanel.hidesOnDeactivate = NO;
+        tdPanel.level = NSFloatingWindowLevel;
+        tdPanel.sharingType = NSWindowSharingNone;
+        tdPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        tdPanel.contentView = [TDOutline new];
+    }
+    TDOutline *view = (TDOutline *)tdPanel.contentView;
+    if (wid != tracked || pid != owner) view.until = 0;
+    tracked = wid;
+    owner = pid;
+    if (x >= 0 && y >= 0) {
+        view.point = NSMakePoint(x/1000., y/1000.);
+        view.until = NSProcessInfo.processInfo.systemUptime + 0.42;
+    }
+    view.needsDisplay = YES;
+    if (!tracking) {
+        tracking = [NSTimer scheduledTimerWithTimeInterval:0.08 repeats:YES
+            block:^(NSTimer *timer) { (void)timer; refreshOutline(); }];
+    }
+    refreshOutline();
+}
+
+bool td_focused(int pid, unsigned wid, unsigned popup) {
+    if (td_front() != pid) return false;
+    for (NSDictionary *w in windows()) {
+        if ([w[(id)kCGWindowOwnerPID] intValue] != pid) continue;
+        unsigned current = [w[(id)kCGWindowNumber] unsignedIntValue];
+        if (current == popup || current == wid) return true;
+        CGRect r;
+        if (bounds(w, &r)) return false;
+    }
+    return false;
+}

@@ -51,40 +51,42 @@ function commitDoc(doc: string) {
   return writes
 }
 
+let pendingSave:
+  | {
+      promise: Promise<void>
+      resolve: () => void
+      reject: (error: unknown) => void
+    }
+  | undefined
+
 export function flushSave() {
-  if (saveTimer !== null) {
-    clearTimeout(saveTimer)
-    saveTimer = null
+  if (saveTimer !== null) clearTimeout(saveTimer)
+  saveTimer = null
+  if (pendingDoc === null) return writes
+  const result = commitDoc(pendingDoc)
+  pendingDoc = null
+  if (pendingSave) {
+    result.then(pendingSave.resolve, pendingSave.reject)
+    pendingSave = undefined
   }
-  if (pendingDoc !== null) {
-    const doc = pendingDoc
-    pendingDoc = null
-    return commitDoc(doc)
-  }
-  return writes
+  return result
 }
 
 export function save(ws: Workspace, debounceMs = 0) {
-  const doc = JSON.stringify(ws)
-  if (debounceMs <= 0) {
-    pendingDoc = null
-    if (saveTimer !== null) {
-      clearTimeout(saveTimer)
-      saveTimer = null
-    }
-    return commitDoc(doc)
-  }
-  pendingDoc = doc
+  pendingDoc = JSON.stringify(ws)
+  if (debounceMs <= 0) return flushSave()
   if (saveTimer !== null) clearTimeout(saveTimer)
-  return new Promise<void>((resolve, reject) => {
-    saveTimer = setTimeout(() => {
-      saveTimer = null
-      const latest = pendingDoc
-      pendingDoc = null
-      if (latest === null) return resolve()
-      commitDoc(latest).then(resolve, reject)
-    }, debounceMs)
-  })
+  saveTimer = setTimeout(flushSave, debounceMs)
+  if (!pendingSave) {
+    let resolve!: () => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<void>((ok, fail) => {
+      resolve = ok
+      reject = fail
+    })
+    pendingSave = { promise, resolve, reject }
+  }
+  return pendingSave.promise
 }
 export async function exportCopy(kind: 'project' | 'skill', body: string) {
   await flushSave()
@@ -125,6 +127,7 @@ export async function desktop<T>(
   target?: Target,
   action?: Step,
   includeImage?: boolean,
+  highlight?: boolean,
 ) {
   if (op === 'connect' || op === 'connect_global' || op === 'buttons') {
     await flushSave()
@@ -134,11 +137,13 @@ export async function desktop<T>(
     project,
     target: target ?? null,
     action: action ?? null,
+    highlight,
     ...(includeImage !== undefined ? { includeImage } : {}),
   })
 }
-export const previewObservation = (observationId: string) =>
-  invoke<Frame>('preview_observation', { observationId })
+export const setHighlight = (visible: boolean) => invoke<void>('set_highlight', { visible })
+export const previewObservation = (observationId: string, project: string) =>
+  invoke<Frame>('preview_observation', { observationId, project })
 export async function activate(project: string, target: Target) {
   await flushSave()
   return invoke<void>('activate', { project, target })
@@ -148,13 +153,13 @@ export async function record(project: string, target: Target | undefined, op: st
   return invoke<Step[]>('record', { project, target: target ?? null, op })
 }
 export { parseModelJson }
-export async function plan(input: unknown, image: Frame) {
-  // Zero-copy IPC: send only observationId when available instead of re-serializing ~850KB Base64.
-  const imageArg =
-    image.observationId && image.mimeType !== 'text/plain'
-      ? { observationId: image.observationId, mimeType: image.mimeType }
-      : image
-  const result = await invoke<string>('plan', { payload: JSON.stringify(input), image: imageArg })
+export async function plan(input: unknown, image: Frame, project: string) {
+  if (!image.observationId) throw Error('窗口画面已过期，请重新观察')
+  const result = await invoke<string>('plan', {
+    project,
+    payload: JSON.stringify(input),
+    observationId: image.observationId,
+  })
   return parseModelJson(result)
 }
 export function on<T>(name: string, fn: (data: T) => void) {

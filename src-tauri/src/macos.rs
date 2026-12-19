@@ -8,6 +8,8 @@ extern "C" {
     fn td_end();
     fn td_activate(pid: i32) -> bool;
     fn td_front() -> i32;
+    fn td_focused(pid: i32, wid: u32, popup: u32) -> bool;
+    fn td_highlight(pid: i32, wid: u32, x: i32, y: i32);
     fn free(ptr: *mut c_void);
 }
 fn decode(p: *mut c_char) -> Res<Value> {
@@ -57,4 +59,15 @@ pub(super) fn current(t: &Target) -> Res<bool> {
 }
 pub(super) fn consent_label(t: &Target) -> Res<String> {
     Ok(t.bundle.clone())
+}
+
+pub(super) fn highlight(pid: i32, wid: u32, x: i32, y: i32) {
+    unsafe { td_highlight(pid, wid, x, y) }
+}
+
+pub(super) fn focused(t: &Target, popup: u32) -> bool {
+    unsafe { td_focused(t.pid, t.id, popup) }
+}
+pub(super) fn desk_front() -> bool {
+    unsafe { td_front() == std::process::id() as i32 }
 }

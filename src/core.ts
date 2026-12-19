@@ -61,6 +61,7 @@ export type Project = {
 export type Workspace = { current: string; projects: Project[] }
 export const keys = ['tab', 'return', 'escape', 'space', 'up', 'down', 'left', 'right']
 export const MAX_BATCH_ACTIONS = 5
+export const MAX_TASK_ACTIONS = 12
 export const uid = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
 export function project(name: string): Project {
@@ -90,8 +91,7 @@ export function validate(steps: unknown, template = false): Step[] {
   if (!Array.isArray(steps) || !steps.length || steps.length > 20) throw Error('请提供 1–20 个步骤')
   return steps.map((s) => {
     if (s && typeof s === 'object' && !Array.isArray(s)) {
-      const only = (...fields: string[]) =>
-        Object.keys(s).every((k) => k === 'kind' || fields.includes(k))
+      const only = (...fields: string[]) => Object.keys(s).every((k) => k === 'kind' || fields.includes(k))
       const point = [s.x, s.y].every((n) => Number.isInteger(n) && n >= 0 && n <= 999)
       if (s.kind === 'button' && only('name')) return { kind: 'button', name: checkText(s.name) }
       if (s.kind === 'switch' && only('app')) return { kind: 'switch', app: checkText(s.app) }
@@ -202,8 +202,7 @@ export function suggestButton(step: Step, buttons: ButtonHint[]) {
   const hits = buttons.filter(
     ({ rect: [x, y, w, h] }) => step.x >= x && step.y >= y && step.x + 1 <= x + w && step.y + 1 <= y + h,
   )
-  if (hits.length === 1 && buttons.filter((b) => b.name === hits[0].name).length === 1)
-    return hits[0].name
+  if (hits.length === 1 && buttons.filter((b) => b.name === hits[0].name).length === 1) return hits[0].name
 }
 export function point(x: number, y: number) {
   const scaled = (n: number) => Math.min(999, Math.max(0, Math.floor(n * 1000)))
@@ -250,59 +249,31 @@ export function decision(input: unknown): Decision {
   if (hasActions && keysList.every((k) => k === 'actions' || k === 'reason' || k === 'checkpoint')) {
     if (!Array.isArray(v.actions) || v.actions.length < 1 || v.actions.length > MAX_BATCH_ACTIONS)
       throw Error(`动作序列必须包含 1–${MAX_BATCH_ACTIONS} 个有效步骤`)
-    const steps = validate(v.actions)
+    // Validate even the discarded tail. Only text and keyboard input may follow
+    // the first action, and only while the interaction stays within a form.
+    const batch = validate(v.actions)
+    const boundary = batch.findIndex((step, i) => {
+      if (!i) return false
+      const prev = batch[i - 1]
+      return (
+        (step.kind !== 'type' && step.kind !== 'key') ||
+        !(prev.kind === 'click' || prev.kind === 'type' || (prev.kind === 'key' && prev.key === 'tab'))
+      )
+    })
+    const steps = boundary < 0 ? batch : batch.slice(0, boundary)
     const reason = checkText(v.reason, 500)
     const checkpoint = v.checkpoint !== undefined ? checkText(v.checkpoint, 200) : undefined
-    return { action: steps[0], actions: steps, reason, ...(checkpoint ? { checkpoint } : {}) }
+    return { action: steps[0], actions: steps, reason, ...(checkpoint && boundary < 0 ? { checkpoint } : {}) }
   }
   throw Error('需要模型返回有效动作或明确的结束状态')
 }
 export function parseModelJson(raw: string): unknown {
   const trimmed = raw.trim()
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  const candidate = (fenced ? fenced[1] : trimmed).trim()
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)```$/i)
   try {
-    return JSON.parse(candidate)
+    return JSON.parse(fenced ? fenced[1] : trimmed)
   } catch {
-    let depth = 0
-    let start = -1
-    let inStr = false
-    let esc = false
-    for (let i = 0; i < trimmed.length; i++) {
-      const ch = trimmed[i]
-      if (inStr) {
-        if (esc) esc = false
-        else if (ch === '\\') esc = true
-        else if (ch === '"') inStr = false
-        continue
-      }
-      if (ch === '"') inStr = true
-      else if (ch === '{') {
-        if (depth === 0) start = i
-        depth++
-      } else if (ch === '}' && depth > 0) {
-        depth--
-        if (depth === 0 && start >= 0) {
-          try {
-            return JSON.parse(trimmed.slice(start, i + 1))
-          } catch {
-            start = -1
-          }
-        }
-      }
-    }
-    if (/DSML/i.test(trimmed)) {
-      const dsmlAction = trimmed.match(/"kind"\s*:\s*"(?:click|scroll|type|key|button|switch)"[^}<]*/)
-      if (dsmlAction) {
-        try {
-          const parsed = JSON.parse('{' + dsmlAction[0].replace(/,\s*$/, '') + '}')
-          const [validAction] = validate([parsed])
-          const reasonMatch = trimmed.match(/"reason"\s*:\s*"([^"\\]{1,200})"/)
-          return { action: validAction, reason: reasonMatch?.[1] || '继续执行下一步' }
-        } catch {}
-      }
-    }
-    throw Error('模型未返回有效 JSON：' + trimmed.slice(0, 120))
+    throw Error('模型未返回完整的 JSON，已停止执行')
   }
 }
 export function context(
@@ -315,6 +286,7 @@ export function context(
     globalMode?: boolean
     windows?: Target[]
     priorTurns?: { task: string; summary: string }[]
+    checkpoint?: string
     reasoningEffort?: ReasoningEffort
   },
 ) {
@@ -348,7 +320,8 @@ export function context(
     application: target ? target.name : '未绑定窗口（全局自动模式）',
     prompt: p.prompt,
     knowledge,
-    completed: completed.slice(-12),
+    completed: completed.slice(-MAX_TASK_ACTIONS),
+    ...(opts?.checkpoint ? { checkpoint: opts.checkpoint } : {}),
     ...(opts?.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
     ...(opts?.priorTurns?.length ? { conversationHistory: opts.priorTurns.slice(-3) } : {}),
     ...(opts?.globalMode
@@ -357,9 +330,7 @@ export function context(
           availableWindows: compactWins,
         }
       : {}),
-    demonstration: skill
-      ? { name: skill.name, note: skill.note, steps: skill.versions.at(-1) }
-      : undefined,
+    demonstration: skill ? { name: skill.name, note: skill.note, steps: skill.versions.at(-1) } : undefined,
   }
 }
 export function pack(p: Project, withContext: boolean) {

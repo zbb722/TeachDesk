@@ -73,7 +73,9 @@ test('multi-action sequence protocol validates entire batch upfront', () => {
 test('adaptive waiting replaces fixed 250ms with action-aware delays', () => {
   assert.ok(stepDelayMs({ kind: 'type', text: 'abc' }, true) <= 40)
   assert.ok(stepDelayMs({ kind: 'key', key: 'tab' }, true) <= 40)
-  assert.ok(stepDelayMs({ kind: 'key', key: 'return' }, false) > stepDelayMs({ kind: 'key', key: 'tab' }, false))
+  assert.ok(
+    stepDelayMs({ kind: 'key', key: 'return' }, false) > stepDelayMs({ kind: 'key', key: 'tab' }, false),
+  )
   assert.ok(stepDelayMs(click, true) < 250)
   assert.ok(stepDelayMs({ kind: 'switch', app: 'Edge' }, false) <= 200)
 })
@@ -83,17 +85,22 @@ test('adaptive reasoning effort defaults to off and escalates on failure or stuc
   assert.equal(selectReasoningEffort({ failures: 1, history: [click], hasSkill: false }), 'low')
   assert.equal(selectReasoningEffort({ failures: 0, history: [click, click], hasSkill: false }), 'low')
   assert.equal(selectReasoningEffort({ failures: 2, history: [click], hasSkill: false }), 'high')
-  assert.equal(selectReasoningEffort({ failures: 0, history: [click, click, click], hasSkill: false }), 'high')
+  assert.equal(
+    selectReasoningEffort({ failures: 0, history: [click, click, click], hasSkill: false }),
+    'high',
+  )
 })
-test('parseModelJson handles raw JSON, fenced JSON, valid DSML recovery and rejects fragments', () => {
+test('parseModelJson handles raw JSON, fenced JSON, and rejects incomplete or ambiguous decisions', () => {
   assert.deepEqual(parseModelJson('{"done":"ok"}'), { done: 'ok' })
   assert.deepEqual(parseModelJson('```json\n{"actions":[{"kind":"key","key":"tab"}],"reason":"切换"}\n```'), {
     actions: [{ kind: 'key', key: 'tab' }],
     reason: '切换',
   })
-  const dsml = '<｜DSML｜invoke name="action"><｜DSML｜parameter name="kind":"click","x":986,"y":31}</｜DSML｜parameter>'
-  const recovered = parseModelJson(dsml)
-  assert.deepEqual(recovered.action, { kind: 'click', x: 986, y: 31 })
+  const dsml =
+    '<｜DSML｜invoke name="action"><｜DSML｜parameter name="kind":"click","x":986,"y":31}</｜DSML｜parameter>'
+  assert.throws(() => parseModelJson(dsml))
+  assert.throws(() => parseModelJson('{"done":"ok"} {"blocked":"no"}'))
+  assert.throws(() => parseModelJson('{"actions":[{"kind":"click","x":1,"y":2}'))
   // Reject malformed / out-of-range DSML fragments
   assert.throws(() => parseModelJson('<DSML>"kind":"click","x":1200,"y":31}'))
   assert.throws(() => parseModelJson('<DSML>"kind":"shell","cmd":"rm -rf /"}'))
@@ -182,4 +189,16 @@ test('a named button has no fallback, snapshot id or private log label', () => {
   const imported = unpack(pack(p, false))
   assert.deepEqual(imported.skills[0].versions, [[step]])
   assert.equal(imported.skills[0].approved, false)
+})
+
+test('reobserve after transitions and before using new coordinates', () => {
+  const type = { kind: 'type', text: 'test' }
+  const enter = { kind: 'key', key: 'return' }
+  for (const first of [enter, { kind: 'switch', app: 'Sample' }, { kind: 'scroll', x: 2, y: 3, delta: 1 }]) {
+    const next = decision({ actions: [first, click, type], reason: '测试', checkpoint: '完成' })
+    assert.deepEqual(next.actions, [first])
+    assert.equal(next.checkpoint, undefined)
+  }
+  assert.deepEqual(decision({ actions: [click, type, click], reason: '测试' }).actions, [click, type])
+  assert.throws(() => decision({ actions: [enter, { kind: 'invalid' }], reason: '测试' }))
 })

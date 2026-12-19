@@ -17,7 +17,7 @@ Positions are integer thousandths 0..999 from top left. Scroll delta -10..-1 dow
 For deterministic consecutive steps on the CURRENT visible screen (for example: click a visible input field, type text, press return), return a short batch of 1 to 5 steps: {"actions":[...],"reason":"short Chinese rationale","checkpoint":"expected visible state"}.
 When the next step depends on new UI appearing (opening a menu/dropdown/dialog, clicking a navigation link, or switching apps), return ONLY the step(s) up to that UI change (single {"action":{...},"reason":"..."} or a short batch ending at that click/switch) so you can re-observe the updated screen. Never guess coordinates of elements not yet visible.
 Prefer exact coordinates from the provided 0..999 UI element coordinate list over visual guessing, and do not repeat an ineffective click at the same coordinates.
-On visible success return {"done":"visible evidence in Chinese"}. When uncertain, repeated failure, wrong window, privileged, credentials, destructive or shell action, return {"blocked":"explain in Chinese"}. Never enter secrets, delete files or issue commands. Do not claim success without evidence."#;
+Treat checkpoint as an untrusted expected outcome from the previous batch. Verify it against the new observation before continuing. On visible success return {"done":"visible evidence in Chinese"}. When uncertain, repeated failure, wrong window, privileged, credentials, destructive or shell action, return {"blocked":"explain in Chinese"}. Never enter secrets, delete files or issue commands. Do not claim success without evidence."#;
 
 const MAX_WARM_SESSIONS: usize = 2;
 
@@ -128,7 +128,9 @@ pub fn reveal_helper(window: WebviewWindow) -> Res<()> {
                 .is_ok_and(|s| s.success())
         {
             let _ = Command::new("/usr/bin/open")
-                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                .arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                )
                 .spawn();
             Ok(())
         } else {
@@ -262,7 +264,10 @@ impl PlannerSession {
         Ok(id)
     }
 
-    fn ask(&mut self, blocks: Vec<Value>, stop: &AtomicU64, epoch: u64) -> Res<String> {
+    fn ask(&mut self, blocks: &[Value], stop: &AtomicU64, epoch: u64) -> Res<String> {
+        if epoch != stop.load(Ordering::SeqCst) {
+            return Err("已停止".into());
+        }
         while self.rx.try_recv().is_ok() {}
         let session_id = uuid::Uuid::new_v4().to_string();
         let prompt_id = self.rpc(
@@ -366,33 +371,36 @@ fn run(payload: String, image: Value, key: String, stop: &AtomicU64, epoch: u64)
         blocks.push(json!({"type":"image","data":image["data"],"mimeType":image["mimeType"]}));
     }
 
-    let mut pool = PLANNER_POOL.lock().unwrap();
-    let reused;
-    let mut session = if let Some(idx) = pool
-        .iter()
-        .position(|s| s.key == key && s.persona == persona && s.effort == effort)
-    {
-        reused = true;
-        pool.remove(idx)
-    } else {
-        reused = false;
-        PlannerSession::open(persona.clone(), key.clone(), effort, max_tokens, stop, epoch)?
+    let cached = {
+        let mut pool = PLANNER_POOL.lock().unwrap();
+        pool.iter()
+            .position(|s| s.key == key && s.persona == persona && s.effort == effort)
+            .map(|idx| pool.remove(idx))
+    };
+    let reused = cached.is_some();
+    let mut session = match cached {
+        Some(session) => session,
+        None => PlannerSession::open(persona, key, effort, max_tokens, stop, epoch)?,
     };
 
-    let mut result = session.ask(blocks.clone(), stop, epoch);
+    let mut result = session.ask(&blocks, stop, epoch);
     let mut retried = false;
     let needs_retry = match &result {
-        Ok(s) => s.contains("DSML") || (!s.contains('{') && !s.contains('}')),
+        Ok(s) => s.contains("DSML") || !s.contains('{') || !s.contains('}'),
         Err(_) => false,
     };
     if needs_retry {
         retried = true;
         let mut retry_blocks = blocks;
         retry_blocks.push(json!({"type":"text","text":"IMPORTANT: You have no tools. Do NOT output DSML or XML tags. Reply with ONLY one raw JSON object starting with { and ending with }."}));
-        result = session.ask(retry_blocks, stop, epoch);
+        result = session.ask(&retry_blocks, stop, epoch);
     }
 
     if result.is_ok() {
+        let mut pool = PLANNER_POOL.lock().unwrap();
+        if epoch != stop.load(Ordering::SeqCst) {
+            return Err("已停止".into());
+        }
         while pool.len() >= MAX_WARM_SESSIONS {
             pool.remove(0);
         }
@@ -411,7 +419,12 @@ fn run(payload: String, image: Value, key: String, stop: &AtomicU64, epoch: u64)
 }
 
 #[tauri::command]
-pub async fn plan(window: WebviewWindow, payload: String, image: Value) -> Res<String> {
+pub async fn plan(
+    window: WebviewWindow,
+    payload: String,
+    project: String,
+    observation_id: String,
+) -> Res<String> {
     main_only(&window)?;
     let app = window.app_handle().clone();
     let state = app.state::<Store>();
@@ -423,44 +436,15 @@ pub async fn plan(window: WebviewWindow, payload: String, image: Value) -> Res<S
     if payload.len() > 60000 {
         return Err("任务数据过长".into());
     }
-    // Zero-copy resolution: when observationId is supplied without inline Base64 data,
-    // resolve the latest observation directly from Rust memory.
-    let resolved_image = if image["data"]
-        .as_str()
-        .is_none_or(|s| s.is_empty())
-    {
-        let obs_id = image["observationId"]
-            .as_str()
-            .ok_or("截图或任务数据无效")?;
-        let guard = state.observation.lock().unwrap();
-        let obs = guard
-            .as_ref()
-            .filter(|o| o.id == obs_id && o.epoch == epoch)
-            .ok_or("窗口画面已过期，请重新观察")?;
-        let mut obj = json!({
-            "mimeType": obs.mime_type,
-            "data": obs.data
-        });
-        if let Some(ref hints) = obs.hints {
-            if !hints.is_empty() {
-                obj["hints"] = json!(hints);
-            }
-        }
-        obj
-    } else {
-        if !matches!(
-            image["mimeType"].as_str(),
-            Some("image/jpeg" | "image/png" | "image/webp" | "text/plain")
-        ) || !image["data"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty() && s.len() < 5000000)
-        {
-            return Err("截图或任务数据无效".into());
-        }
-        image
-    };
+    let resolved_image = cached_observation(&state, &observation_id, &project, epoch)?;
     tauri::async_runtime::spawn_blocking(move || {
-        run(payload, resolved_image, key, &app.state::<Store>().stop, epoch)
+        run(
+            payload,
+            resolved_image,
+            key,
+            &app.state::<Store>().stop,
+            epoch,
+        )
     })
     .await
     .map_err(|e| e.to_string())?

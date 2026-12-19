@@ -11,7 +11,7 @@ pub struct Button {
     pub id: u32,
     pub name: String,
     // Window-relative thousandths, same basis as the recorder.
-    rect: [f64; 4],
+    pub rect: [f64; 4],
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -108,7 +108,8 @@ mod tests {
     #[test]
     fn named_button_is_unique_and_window_scoped() {
         let row = r#"  - [17] AXButton selected=false "确定" actions=["AXPress"] bounds=[-50.0,40,100,30]"#;
-        let menu_item = r#"  - [23] AXMenuItem "高性能平台" actions=["AXPress"] bounds=[-40.0,80,120,24]"#;
+        let menu_item =
+            r#"  - [23] AXMenuItem "高性能平台" actions=["AXPress"] bounds=[-40.0,80,120,24]"#;
         let read = |body: &str| {
             parse(&json!({"frame":{"x":-100,"y":10,"width":500,"height":300},
             "tree":format!("AX scope=window offsets=UTF-16 bounds=global-points\n{body}")}))

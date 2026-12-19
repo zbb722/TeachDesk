@@ -128,14 +128,37 @@ fn preview_observation(
     window: WebviewWindow,
     state: State<Store>,
     observation_id: String,
+    project: String,
 ) -> Res<Value> {
     main_only(&window)?;
     let epoch = state.stop.load(Ordering::SeqCst);
+    cached_observation(&state, &observation_id, &project, epoch)
+}
+
+fn cached_observation(
+    state: &Store,
+    observation_id: &str,
+    project: &str,
+    epoch: u64,
+) -> Res<Value> {
+    let current: String = state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(doc, '$.current') FROM workspace WHERE id=2",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if current != project {
+        return Err("项目已切换，请重新观察".into());
+    }
     let guard = state.observation.lock().unwrap();
     let Some(obs) = guard.as_ref() else {
         return Err("暂无可预览的窗口画面".into());
     };
-    if obs.id != observation_id || obs.epoch != epoch {
+    if obs.id != observation_id || obs.epoch != epoch || obs.project != project {
         return Err("窗口画面已过期，请刷新".into());
     }
     Ok(json!({
@@ -227,8 +250,9 @@ fn set_key(window: WebviewWindow, state: State<Store>, value: String) -> Res<boo
     Ok(!value.is_empty())
 }
 #[tauri::command]
-fn cancel(state: State<Store>) {
+fn cancel(app: tauri::AppHandle, state: State<Store>) {
     state.stop.fetch_add(1, Ordering::SeqCst);
+    desktop::clear_highlight(app);
     desktop::stop_recording();
     planner::reset();
     if let Ok(mut obs) = state.observation.try_lock() {
@@ -262,7 +286,7 @@ fn main() {
             }
             if *shortcut == stop {
                 if let Some(state) = app.try_state::<Store>() {
-                    cancel(state);
+                    cancel(app.clone(), state);
                 }
                 let _ = app.emit_to("main", "stop", ());
             } else if *shortcut == quick {
@@ -323,7 +347,7 @@ fn main() {
                 .unwrap()
                 .on_window_event(move |e| {
                     if let tauri::WindowEvent::Destroyed = e {
-                        cancel(handle.state::<Store>());
+                        cancel(handle.clone(), handle.state::<Store>());
                         handle.exit(0);
                     }
                 });
@@ -340,6 +364,7 @@ fn main() {
             set_compact_mode,
             desktop::windows,
             desktop::desktop,
+            desktop::set_highlight,
             desktop::record,
             desktop::activate,
             cancel,
@@ -357,6 +382,46 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observations_require_the_current_project_frame_and_epoch() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE workspace(id INTEGER PRIMARY KEY, doc TEXT);
+            INSERT INTO workspace VALUES (2,'{"current":"p1"}');"#,
+        )
+        .unwrap();
+        let state = Store {
+            db: Mutex::new(db),
+            stop: AtomicU64::new(1),
+            shortcuts: false,
+            connection: Mutex::new(None),
+            key: Mutex::new(String::new()),
+            saved_bounds: Mutex::new(None),
+            observation: Mutex::new(Some(CachedObservation {
+                id: "frame".into(),
+                project: "p1".into(),
+                epoch: 1,
+                data: "visible".into(),
+                mime_type: "text/plain".into(),
+                hints: None,
+            })),
+        };
+        assert_eq!(
+            cached_observation(&state, "frame", "p1", 1).unwrap()["data"],
+            "visible"
+        );
+        assert!(cached_observation(&state, "old", "p1", 1).is_err());
+        assert!(cached_observation(&state, "frame", "p1", 2).is_err());
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE workspace SET doc=?1", [r#"{"current":"p2"}"#])
+            .unwrap();
+        assert!(cached_observation(&state, "frame", "p1", 1).is_err());
+        assert!(cached_observation(&state, "frame", "p2", 1).is_err());
+    }
+
     #[test]
     fn refuse_overwrite_and_wrong_suffix() {
         let dir = tempfile::tempdir().unwrap();

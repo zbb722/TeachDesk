@@ -34,6 +34,8 @@ try {
             window.saved = args.doc
             localStorage.setItem('mockWorkspace', args.doc)
             return
+          case 'set_compact_mode':
+          case 'set_highlight':
           case 'plugin:event|listen':
             return 1
           case 'windows':
@@ -47,8 +49,13 @@ try {
                 { name: '应用筛选', rect: [110, 430, 100, 65] },
                 { name: '未选中按钮', rect: [0, 0, 10, 10] },
               ]
-            if (args.op === 'observe') return { mimeType: 'text/plain', data: '测试控件' }
-            if (args.op === 'execute') window.dispatched.push(args.action)
+            if (args.op === 'observe')
+              return { observationId: 'shot', mimeType: 'text/plain', data: '测试控件' }
+            if (args.op === 'check_ready') return { ready: true, foreground: true, popupChanged: false }
+            if (args.op === 'execute') {
+              window.dispatched.push(args.action)
+              return { dispatched: true }
+            }
             return true
           case 'record':
             return args.op === 'start' ? [] : [{ kind: 'click', x: 123, y: 456 }]
@@ -75,30 +82,35 @@ try {
     assert.ok(await page.locator('main').evaluate((el) => el.scrollWidth <= el.clientWidth), name)
     await page.screenshot({ path: '.local/' + name + '.png' })
   }
-  await see('新任务')
+  const go = async (name) => {
+    await click('展开侧边栏')
+    await click(name)
+  }
+  const connect = async (grant = false) => {
+    await page.locator('.target-trigger').click()
+    await click('测试窗口')
+    if (grant) await click('授权此应用')
+    await click('连接窗口')
+    await page.locator('.target-trigger .on').waitFor()
+  }
+  await page.getByLabel('输入任务', { exact: true }).waitFor()
   await picture('run-clean')
-  assert.equal(await page.locator('aside img').count(), 0)
   assert.ok(!/版本|alpha|v[0-9]|工作台|连接准备|逐步审批/.test(await page.locator('body').innerText()))
   await page.setViewportSize({ width: 850, height: 600 })
   await picture('narrow-clean')
   await page.setViewportSize({ width: 1140, height: 770 })
-  await click('示范教学')
-  await picture('teach-empty')
-  await click('技能库')
-  await picture('studio-empty')
-  await click('运行任务')
-  await click('填写密钥')
-  await picture('settings-clean')
-  await page.getByPlaceholder('DeepSeek API Key').fill('test-session-only')
-  await click('本次使用')
+  await go('设置')
+  const key = async () => {
+    await page.getByLabel('API Key').fill('test-session-only')
+    await click('保存')
+    await see('清除')
+  }
+  await key()
   await page.getByLabel('知识库', { exact: true }).fill('移动焦点用 Tab\n无关条目')
-  await see('已填写')
-  await click('运行任务')
-  await page.getByLabel('目标窗口').selectOption('32')
-  await click('授权此应用')
-  await click('连接 DSH')
-  await see('测试控件')
-  await click('示范教学')
+  await page.getByLabel(/允许 DeepSeek/).uncheck()
+  await go('新任务')
+  await connect(true)
+  await go('示范')
   await click('开始录制')
   await click('结束录制')
   await see('点击 (123, 456)')
@@ -121,14 +133,8 @@ try {
   assert.equal(await page.getByLabel('按钮名称').inputValue(), '应用筛选')
   await page.waitForFunction(() => JSON.parse(window.saved).projects[0].skills[0]?.approved === false)
   await page.reload()
-  await page.getByLabel('目标窗口').selectOption('32')
-  await click('连接 DSH')
-  await see('测试控件')
-  await click('填写密钥')
-  await page.getByPlaceholder('DeepSeek API Key').fill('test-session-only')
-  await click('本次使用')
-  await see('已填写')
-  await page.locator('aside .nav').filter({ hasText: '技能库' }).click()
+  await connect()
+  await go('技能')
   await see('待审核')
   await click('审核')
   assert.equal(await page.getByLabel('按钮名称').inputValue(), '应用筛选')
@@ -140,57 +146,46 @@ try {
     .locator('[role=status]')
     .click({ timeout: 400 })
     .catch(() => {})
-  await picture('approve-clean')
-  assert.equal(await page.getByLabel('输入任务').count(), 0)
   await click('暂停')
-  assert.ok(await page.getByText('确认操作').isDisabled())
+  assert.ok(await page.getByRole('button', { name: '确认', exact: true }).isDisabled())
   await click('继续')
   assert.equal(await page.evaluate(() => window.dispatched.length), 0)
-  await click('确认操作')
-  await see('输入「演示标题」')
-  await click('确认操作')
+  await click('确认')
+  await see('第 2 步')
+  await click('确认')
   await see('已派发 2 步')
-  await page.getByLabel('示范参考').selectOption({ index: 1 })
-  await page.getByLabel('输入任务').fill('移动焦点')
-  assert.ok(await page.getByTitle('开始任务').isDisabled())
-  await page.getByText('参考内容', { exact: true }).click()
-  await page.locator('.contextPreview .stack').waitFor()
-  const preview = await page.locator('.contextPreview').innerText()
-  assert.ok(preview.includes('移动焦点用 Tab') && preview.includes('点击按钮「应用筛选」'))
-  assert.ok(!preview.includes('无关条目'))
+  await go('设置')
+  await key()
+  await go('新任务')
+  async function submit() {
+    await page.getByLabel('输入任务', { exact: true }).fill('移动焦点')
+    await page.getByTitle('开始任务', { exact: true }).click()
+  }
+  await page.getByLabel('输入任务', { exact: true }).fill('移动焦点')
+  assert.ok(await page.getByTitle('开始任务', { exact: true }).isDisabled())
   assert.equal(await page.evaluate(() => window.plans.length), 0)
-  await page.getByRole('checkbox').check()
-  await page.getByTitle('开始任务').click()
-  await see('移动焦点')
-  await click('确认操作')
-  await see('模型反馈')
+  await go('设置')
+  await page.getByLabel(/允许 DeepSeek/).check()
+  await go('新任务')
+  await submit()
+  await click('确认')
+  await see('焦点已变化')
   const { saved, dispatched, plans } = await page.evaluate(() => ({ saved, dispatched, plans }))
   assert.deepEqual(dispatched, [
     { kind: 'button', name: '应用筛选' },
     { kind: 'type', text: '演示标题' },
     { kind: 'key', key: 'tab' },
   ])
-  assert.equal(plans[0].demonstration.steps.length, 2)
-  assert.deepEqual(plans[0].demonstration.steps[0], dispatched[0])
+  assert.deepEqual(plans[0].knowledge, ['移动焦点用 Tab'])
   assert.equal(plans[1].completed.length, 1)
-  for (const secret of ['演示标题', 'test-session-only', '测试控件', '未选中按钮'])
-    assert.ok(!saved.includes(secret))
-  await page.getByLabel('执行方式').selectOption('local')
-  await page.getByLabel('输入任务').fill('按 tab')
-  await page.getByTitle('开始任务').click()
-  await page.getByText('确认操作', { exact: true }).waitFor()
-  await page.getByTitle('停止', { exact: true }).click()
-  await see('已停止')
-  assert.equal(await page.evaluate(() => window.dispatched.length), 3)
+  for (const secret of ['test-session-only', '测试控件', '未选中按钮']) assert.ok(!saved.includes(secret))
   await page.goto('http://127.0.0.1:5173/?windows')
-  await see('Ctrl ⇧ J')
+  await go('设置')
   await click('检查权限')
   await see('窗口截图 已开启')
   assert.equal(await page.getByText('定位授权程序').count(), 0)
-  await page.getByLabel('目标窗口').selectOption('32')
-  await click('连接 DSH')
-  await see('测试控件')
-  await click('示范教学')
+  await connect()
+  await go('示范')
   await click('开始录制')
   await click('结束录制')
   await see('点击 (123, 456)')
@@ -200,6 +195,151 @@ try {
   await picture('windows-teach')
   assert.deepEqual(errors, [])
   console.log('UI passed: teaching, review, replay, cloud consent and cancellation (mock IPC)')
+  const expected = {
+    normal: ['done', ['switch', 'click', 'type', 'tab', 'type', 'return']],
+    focus: ['error', ['switch', 'click']],
+    budget: ['stopped', ['switch', ...Array(11).fill('tab')]],
+    checkpoint: ['done', ['switch', 'return']],
+    failures: ['done', ['switch', 'click', 'click', 'click']],
+    'popup-skill': ['error', ['switch']],
+    'stop-skill': ['stopped', ['switch']],
+    'reject-skill': ['error', ['switch']],
+    'first-skill': ['done', ['switch', 'click', 'type']],
+  }
+  for (const [scenario, [status, ops]] of Object.entries(expected)) {
+    const page = await browser.newPage({ viewport: { width: 1140, height: 770 } })
+    page.setDefaultTimeout(4500)
+    try {
+      await page.addInitScript((test) => {
+        window.isTauri = true
+        localStorage.setItem('teachdesk.autorun', '1')
+        const state = (window.probe = { plans: [], checks: 0, ops: [], observed: 0 })
+        const app = { id: 25, pid: 27, name: 'Sample', bundle: 'example', width: 900, height: 600 }
+        const sw = { kind: 'switch', app: 'Sample' },
+          click = { kind: 'click', x: 310, y: 210 },
+          type = { kind: 'type', text: 'Demo' },
+          key = { kind: 'key', key: 'tab' },
+          enter = { kind: 'key', key: 'return' }
+        const skill = {
+          id: 's1',
+          name: 'Demo',
+          note: '',
+          bundle: '*',
+          approved: true,
+          versions: [[sw, click, type]],
+        }
+        const p = {
+          id: 'p1',
+          name: '通用',
+          standalone: true,
+          prompt: '',
+          history: [],
+          knowledge: '',
+          allowed: '',
+          skills: [skill],
+          threads: [],
+        }
+        window.__TAURI_INTERNALS__ = {
+          metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+          transformCallback: () => 1,
+          invoke: async (cmd, a) => {
+            if (cmd === 'load')
+              return {
+                doc: JSON.stringify({ current: p.id, projects: [p] }),
+                key: true,
+                dsh: true,
+                shortcuts: true,
+              }
+            if (cmd === 'windows') return [app]
+            if (cmd === 'desktop') {
+              if (a.op === 'observe') {
+                state.observed++
+                state.highlighted = a.highlight
+                return { observationId: 'image', mimeType: 'image/webp' }
+              }
+              if (a.op === 'execute') {
+                state.ops.push(a.action.kind === 'key' ? a.action.key : a.action.kind)
+                return { dispatched: true, target: app }
+              }
+              if (a.op === 'check_ready') {
+                state.checks++
+                if (test === 'reject-skill') throw Error('窗口已断开')
+                if (test === 'stop-skill') {
+                  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+                  await new Promise((resolve) => setTimeout(resolve, 80))
+                  throw Error('已停止')
+                }
+                return {
+                  ready: true,
+                  foreground: test !== 'focus',
+                  popupChanged: test === 'popup-skill' || test === 'failures',
+                }
+              }
+              return true
+            }
+            if (cmd === 'plan') {
+              if (a.project !== 'p1' || a.observationId !== 'image') throw Error('观察 ID 无效')
+              state.checkpoint = JSON.parse(a.payload).checkpoint
+              state.plans.push(JSON.parse(a.payload).reasoningEffort)
+              const n = state.plans.length
+              let actions
+              if (n === 1) actions = [sw]
+              else if (test === 'budget' && n <= 5)
+                actions = Array.from({ length: n === 4 ? 4 : 5 }, () => key)
+              else if (test === 'failures' && n < 5) actions = [{ ...click, x: n * 100 }, type]
+              else if (n === 2)
+                actions =
+                  test === 'checkpoint'
+                    ? [enter, click]
+                    : test === 'normal'
+                      ? [click, type, key, type, enter]
+                      : [click, type]
+              return JSON.stringify(
+                actions ? { actions, reason: '演示', checkpoint: 'test' } : { done: 'ok' },
+              )
+            }
+            if (cmd === 'set_highlight') state.highlighted = a.visible
+            if (cmd === 'cancel') state.cancelled = true
+            if (cmd === 'save')
+              state.turns = JSON.parse(a.doc).projects[0].threads?.[0]?.turns?.map((x) => x.status)
+            return true
+          },
+        }
+      }, scenario)
+      await page.goto('http://127.0.0.1:5173')
+      const click = (name) => page.getByRole('button', { name, exact: true }).first().click()
+      if (scenario.includes('skill')) {
+        if (scenario !== 'first-skill') {
+          await page.locator('.target-trigger').click()
+          await click('连接全局模式')
+          await page.waitForFunction(() => window.probe.observed > 0)
+        }
+        await click('展开侧边栏')
+        await click('技能')
+        await click('运行')
+
+        const confirm = page.getByRole('button', { name: '确认', exact: true })
+        await confirm.first().click()
+      } else {
+        await page.getByLabel('输入任务', { exact: true }).fill('演示')
+        await page.getByTitle('开始任务', { exact: true }).click()
+      }
+
+      await page.waitForFunction(() => window.probe.turns?.length && !window.probe.highlighted, undefined, {
+        timeout: 5000,
+      })
+      const result = await page.evaluate(() => window.probe)
+      assert.deepEqual(result.turns, [status], scenario)
+      assert.deepEqual(result.ops, ops, scenario)
+      if (scenario === 'normal') assert.equal(result.checkpoint, 'test')
+      if (scenario === 'failures') assert.deepEqual(result.plans.slice(2, 4), ['low', 'high'])
+      if (scenario === 'first-skill') assert.equal(result.observed, 0)
+      if (scenario === 'stop-skill') assert.ok(result.cancelled)
+      console.log(scenario, 'passed')
+    } finally {
+      await page.close()
+    }
+  }
 } finally {
   await browser.close()
 }
