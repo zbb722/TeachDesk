@@ -1,0 +1,69 @@
+format: teachdesk/2
+name: 悬臂梁教学示例
+skills:
+  - name: 八组载荷分析
+    note: 在 macOS 的 Edge 中打开 engineering.html，刷新到空白工况再运行。仅供交互测试。
+    bundle: com.microsoft.edgemac
+    scope: window
+    schemaVersion: 2
+    versions:
+      -
+        - { kind: button, name: 铝合金 }
+        - { kind: button, name: 细网格 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "100" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "200" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "300" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "400" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "500" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "600" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "700" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 新增工况 }
+        - { kind: type, text: "800" }
+        - { kind: button, name: 应用载荷 }
+        - { kind: button, name: 运行分析 }
+        - { kind: button, name: 开始求解 }
+        - { kind: button, name: 查看报告 }
+    semanticSteps:
+      - { intent: 点击「铝合金」 }
+      - { intent: 点击「细网格」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「100」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「200」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「300」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「400」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「500」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「600」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「700」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「新增工况」, verifyButton: 应用载荷 }
+      - { intent: 输入「800」 }
+      - { intent: 点击「应用载荷」 }
+      - { intent: 点击「运行分析」, verifyButton: 开始求解 }
+      - { intent: 点击「开始求解」 }
+      - { intent: 点击「查看报告」, verifyButton: 关闭报告 }

@@ -13,7 +13,10 @@ use windows_sys::Win32::{
         TOKEN_USER,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
-    UI::WindowsAndMessaging::*,
+    UI::{
+        Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+        WindowsAndMessaging::*,
+    },
 };
 
 pub(super) const PROVIDER: &str = "cua-mcp-provider-windows";
@@ -205,6 +208,8 @@ pub(super) fn foreground(t: &Target) -> bool {
 #[derive(Default)]
 struct Recorder {
     hook: usize,
+    activation: usize,
+    actions: usize,
     selected: Option<Target>,
     global: bool,
     last_pid: i32,
@@ -220,7 +225,10 @@ unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> 
     if e.flags & LLMHF_INJECTED != 0 {
         return None;
     }
-    let limit = if r.correction { 40 } else { 60 };
+    let limit = if r.correction { 40 } else { 200 };
+    if !r.correction && r.actions >= 100 && msg != WM_LBUTTONUP {
+        return None;
+    }
     let t = if r.global {
         let hwnd = GetForegroundWindow();
         if GetAncestor(WindowFromPoint(e.pt), GA_ROOT) != hwnd {
@@ -249,9 +257,13 @@ unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> 
         (x as u32 * 1000 / t.width) as u16,
         (y as u32 * 1000 / t.height) as u16,
     );
-    if r.global && r.last_pid != t.pid && r.steps.len() < limit - 1 {
-        r.last_pid = t.pid;
-        r.steps.push(json!({"kind":"switch","app":t.name,"ms":e.time}));
+    if r.global
+        && ((msg == WM_LBUTTONUP && r.last_pid != t.pid) || !r.activate(&t, e.time, limit - 1))
+    {
+        return None;
+    }
+    if !r.correction && r.actions >= 100 && msg != WM_LBUTTONUP {
+        return None;
     }
     if msg == WM_MOUSEWHEEL {
         let delta = (e.mouseData >> 16) as i16;
@@ -272,7 +284,10 @@ unsafe fn capture(r: &mut Recorder, msg: u32, e: &MSLLHOOKSTRUCT) -> Option<()> 
     } else {
         let kind = if msg == WM_LBUTTONUP { "up" } else { "click" };
         r.steps
-            .push(json!({"kind":kind, "x":x, "y":y, "ms":e.time}));
+            .push(json!({"kind":kind, "x":x, "y":y, "ms":e.time,"window":t.id}));
+    }
+    if msg != WM_LBUTTONUP {
+        r.actions += 1;
     }
     if r.steps.len() >= limit {
         r.detach()
@@ -289,8 +304,47 @@ unsafe extern "system" fn mouse(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT
     }
     CallNextHookEx(null_mut(), code, msg, data)
 }
+unsafe extern "system" fn activated(
+    hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _obj: i32,
+    _child: i32,
+    _thread: u32,
+    ms: u32,
+) {
+    if hwnd.is_null() || GetForegroundWindow() != hwnd {
+        return;
+    }
+    if let Some(t) = target(hwnd) {
+        if let Ok(mut r) = RECORDER.try_lock() {
+            if r.global && r.activation == hook as usize {
+                r.activate(&t, ms, 199);
+            }
+        }
+    }
+}
 impl Recorder {
+    fn activate(&mut self, t: &Target, ms: u32, limit: usize) -> bool {
+        if self.last_pid == t.pid {
+            return true;
+        }
+        if self.actions >= 100 || self.steps.len() >= limit {
+            return false;
+        }
+        self.actions += 1;
+        self.last_pid = t.pid;
+        self.steps
+            .push(json!({"kind":"switch","app":t.bundle,"name":t.name,"ms":ms}));
+        true
+    }
     fn detach(&mut self) {
+        if self.activation != 0 {
+            unsafe {
+                UnhookWinEvent(self.activation as HWINEVENTHOOK);
+            }
+            self.activation = 0;
+        }
         self.selected = None;
         self.global = false;
         self.last_pid = 0;
@@ -311,6 +365,21 @@ pub(super) fn start(t: Option<&Target>, correction: bool) -> bool {
     }
     *r = Recorder {
         hook: hook as usize,
+        activation: if t.is_none() {
+            unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    null_mut(),
+                    Some(activated),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ) as usize
+            }
+        } else {
+            0
+        },
         correction,
         selected: t.cloned(),
         global: t.is_none(),

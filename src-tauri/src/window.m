@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
 
@@ -96,10 +97,74 @@ static id appObserver;
 static NSMutableArray *recorded;
 static NSTimeInterval lastScroll;
 static pid_t lastPid;
+
+// One pre-click accessibility hint, never a post-click lookup on the next page.
+// Access is scoped to an eligible application. Never query values or editable fields.
+static NSDictionary *hoverHint;
+static NSUInteger recordingGeneration;
+static bool probing;
+static NSTimeInterval lastProbe;
+
+static id axAttribute(AXUIElementRef element, CFStringRef key) {
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element,key,&value) != kAXErrorSuccess) return nil;
+    return CFBridgingRelease(value);
+}
+
+static NSDictionary *buttonAt(pid_t pid, NSNumber *wid, CGPoint point, NSTimeInterval stamp) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return nil;
+    AXUIElementSetMessagingTimeout(app, 0.10);
+    AXUIElementRef element = NULL;
+    AXError err = AXUIElementCopyElementAtPosition(app, point.x, point.y, &element);
+    CFRelease(app);
+    if (err != kAXErrorSuccess || !element) return nil;
+    NSDictionary *hint = nil;
+    AXUIElementSetMessagingTimeout(element, 0.10);
+    NSString *role = axAttribute(element, kAXRoleAttribute);
+    if ([@[@"AXButton",@"AXMenuButton",@"AXPopUpButton",@"AXMenuItem",@"AXLink",@"AXCheckBox",@"AXRadioButton"] containsObject:role]) {
+        NSString *name = axAttribute(element, kAXTitleAttribute);
+        if (![name isKindOfClass:NSString.class] || !name.length) name = axAttribute(element,kAXDescriptionAttribute);
+        id pos = axAttribute(element,kAXPositionAttribute);
+        id size = axAttribute(element,kAXSizeAttribute);
+        CGPoint origin;
+        CGSize extent;
+        if ([name isKindOfClass:NSString.class] && name.length && name.length <= 80 &&
+            ![name containsString:@"@"] && ![name containsString:@"://"] &&
+            [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound &&
+            pos && size && CFGetTypeID((__bridge CFTypeRef)pos) == AXValueGetTypeID() &&
+            CFGetTypeID((__bridge CFTypeRef)size) == AXValueGetTypeID() &&
+            AXValueGetValue((__bridge AXValueRef)pos,kAXValueCGPointType,&origin) &&
+            AXValueGetValue((__bridge AXValueRef)size,kAXValueCGSizeType,&extent)) {
+            CGRect rect = (CGRect){origin,extent};
+            if (CGRectContainsPoint(rect,point)) hint=@{@"pid":@(pid),@"window":wid,@"name":name,@"ms":@(stamp),
+                @"rect":[NSValue valueWithRect:rect]};
+        }
+    }
+    CFRelease(element);
+    return hint;
+}
+
+static void probe(pid_t pid, NSNumber *wid, CGPoint pt, NSTimeInterval time) {
+    if(probing || time-lastProbe < 0.10)return;
+    probing=true;
+    lastProbe=time;
+    NSUInteger generation=recordingGeneration;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        NSDictionary *hint=buttonAt(pid,wid,pt,time);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            probing=false;
+            if (generation == recordingGeneration) hoverHint=hint;
+        });
+    });
+}
+
 void td_end(void){
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ td_end(); }); return; }
     if (monitor) [NSEvent removeMonitor:monitor];
     monitor=nil;
+    hoverHint=nil;
+    ++recordingGeneration;
     if (appObserver) [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:appObserver];
     appObserver=nil;
 }
@@ -113,7 +178,9 @@ bool td_start(int pid,unsigned wid,bool correction) {
     lastScroll=-1;
     lastPid=0;
     bool global = (pid == 0 && wid == 0);
-    int limit = correction ? 40 : 60;
+    // Count logical events separately, reserving mouse-up for the final gesture.
+    int limit = correction ? 40 : 200;
+    __block int actionCount = 0;
     NSRunningApplication *owner = global ? nil : [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if(!global && !eligible(owner)) return false;
     if (global) {
@@ -122,9 +189,12 @@ bool td_start(int pid,unsigned wid,bool correction) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
-            if (!monitor || (int)recorded.count >= limit - 1) return;
+            if (!monitor || actionCount>=100 || (int)recorded.count >= limit - 1) return;
             NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+            hoverHint=nil;
+            ++recordingGeneration;
             if (!eligible(app) || app.processIdentifier == lastPid) return;
+            ++actionCount;
             lastPid = app.processIdentifier;
             NSString *bid = app.bundleIdentifier ?: @"";
             NSString *name = app.localizedName ?: bid;
@@ -133,9 +203,13 @@ bool td_start(int pid,unsigned wid,bool correction) {
         }];
     }
     NSEventMask mask=NSEventMaskLeftMouseDown|NSEventMaskLeftMouseUp|NSEventMaskScrollWheel;
+    if (!correction && AXIsProcessTrusted()) mask |= NSEventMaskMouseMoved;
     monitor=[NSEvent addGlobalMonitorForEventsMatchingMask:mask
         handler:^(NSEvent *e) {
         if ((int)recorded.count>=limit || (!global && owner.terminated)) {td_end(); return;}
+        if (!correction && actionCount>=100 && e.type!=NSEventTypeLeftMouseUp) return;
+        bool moving=e.type==NSEventTypeMouseMoved;
+        if (moving && (probing || e.timestamp-lastProbe < 0.10)) return;
         NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
         if (!front || !e.CGEvent) return;
         if (global) {
@@ -155,25 +229,49 @@ bool td_start(int pid,unsigned wid,bool correction) {
             if ([w[(id)kCGWindowOwnerPID] intValue] != wantPid) return;
             if (!global && [w[(id)kCGWindowNumber] unsignedIntValue] != wid) return;
             if(!bounds(w,&r))return;
+            if(moving){ probe(wantPid,w[(id)kCGWindowNumber],pt,e.timestamp); return; }
+            if(global && lastPid != wantPid && e.type==NSEventTypeLeftMouseUp)return;
+            if (global && lastPid != wantPid && (int)recorded.count >= limit - 1) {td_end();return;}
             long x=MIN(999, MAX(0, (long)(1000*(pt.x-r.origin.x)/r.size.width)));
             long y=MIN(999, MAX(0, (long)(1000*(pt.y-r.origin.y)/r.size.height)));
             if (global && lastPid != wantPid && (int)recorded.count < limit - 1) {
+                ++actionCount;
                 lastPid = wantPid;
                 NSString *bid = front.bundleIdentifier ?: @"";
                 NSString *name = front.localizedName ?: bid;
                 [recorded addObject:@{@"kind":@"switch",@"app":bid.length ? bid : name,@"name":name,@"ms":@(e.timestamp*1000)}];
             }
+            if(!correction && actionCount>=100 && e.type!=NSEventTypeLeftMouseUp){td_end();return;}
+            if(e.type!=NSEventTypeLeftMouseUp) ++actionCount;
             if(scroll){
+                hoverHint=nil;
+                ++recordingGeneration;
                 lastScroll=e.timestamp;
                 [recorded addObject:@{@"kind":@"scroll",@"x":@(x),@"y":@(y),@"delta":@(e.scrollingDeltaY>0?3:-3),@"ms":@(e.timestamp*1000)}];
             }else {
                 NSString *kind=e.type==NSEventTypeLeftMouseUp ? @"up" : @"click";
-                [recorded addObject:@{@"kind":kind,@"x":@(x),@"y":@(y),@"ms":@(e.timestamp*1000)}];
+                NSMutableDictionary *row=[@{@"kind":kind,@"x":@(x),@"y":@(y),@"ms":@(e.timestamp*1000),@"window":w[(id)kCGWindowNumber]} mutableCopy];
+                if(!correction && e.type==NSEventTypeLeftMouseDown){
+                    row[@"count"]=@(e.clickCount);
+                    row[@"bundle"]=front.bundleIdentifier;
+                    NSDictionary *hint=hoverHint;
+                    CGRect b=[hint[@"rect"] rectValue];
+                    if ([hint[@"window"] isEqual:row[@"window"]] && [hint[@"pid"] intValue]==wantPid && e.timestamp >= [hint[@"ms"] doubleValue] &&
+                        e.timestamp-[hint[@"ms"] doubleValue]<1.5 && CGRectContainsPoint(b,pt) && CGRectContainsRect(r,b)) {
+                        row[@"button"]=@{@"name":hint[@"name"],@"rect":@[
+                          @((b.origin.x-r.origin.x)*1000/r.size.width),@((b.origin.y-r.origin.y)*1000/r.size.height),
+                          @(b.size.width*1000/r.size.width),@(b.size.height*1000/r.size.height)]};
+                    }
+                    hoverHint=nil;
+                    ++recordingGeneration;
+                }
+                [recorded addObject:row];
             }
             if ((int)recorded.count>=limit) td_end();
             return;
         }
     }];
+    if (!monitor) td_end();
     return monitor!=nil;
 }
 

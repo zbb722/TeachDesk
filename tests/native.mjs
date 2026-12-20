@@ -13,6 +13,8 @@ if (mac) {
     'AppKit',
     '-framework',
     'CoreGraphics',
+    '-framework',
+    'ApplicationServices',
     'tests/outline.m',
     '-o',
     '.local/outline-test',

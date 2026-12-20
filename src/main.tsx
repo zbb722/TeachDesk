@@ -41,6 +41,8 @@ import {
 } from 'lucide-react'
 import {
   uid,
+  bind,
+  params,
   project,
   describe,
   context,
@@ -48,9 +50,12 @@ import {
   checkText,
   validate,
   point,
-  suggestButton,
   stepDelayMs,
-  MAX_TASK_ACTIONS,
+  planLimit,
+  repeatingClick,
+  noteDispatch,
+  type PlanNote,
+  MAX_SKILL_STEPS,
   selectReasoningEffort,
   type ButtonHint,
   type Target,
@@ -85,6 +90,22 @@ import {
   type SemanticStep,
 } from './skill.ts'
 import { formatUserError, resolveSkillLaunchPlan } from './runtime.ts'
+import {
+  MAX_RECENT_STEPS,
+  activeStageLabel,
+  buildResumeContext,
+  classifyInterruption,
+  fitPayloadBudget,
+  hasContradictoryDone,
+  mergeProgress,
+  resumeSummaryText,
+  sanitizeProgressText,
+  skillVersion,
+  type TaskProgress,
+  type TaskResumeBody,
+  type TaskResumeRecord,
+  type TaskResumeStatus,
+} from './task.ts'
 import { startPerf } from './perf'
 import './style.css'
 
@@ -96,9 +117,14 @@ type DispatchResult = {
   surfaceChanged?: boolean
   outcomeUnknown?: boolean
   target?: Target | null
+  _taskRevision?: number
+  _actionCount?: number
 }
 type SurfaceChange = 'not_dispatched' | 'unknown' | 'batch_interrupted'
 type Job = {
+  plannedView?: string
+  checks?: (string | undefined)[]
+  skillId?: string
   title: string
   steps: Step[]
   history: Step[]
@@ -109,8 +135,21 @@ type Job = {
 }
 type LiveSignal = { ticket: number; pressed: boolean; keyboard: boolean }
 type LiveRun = {
+  scope?: 'window' | 'global'
+  pending?: TaskResumeBody['pending']
+  previousKinds?: string[]
+  skillVersion?: string
+  reference?: Skill
+  redacted?: boolean
+  checkpoint?: string
+  completionRetry?: boolean
   ticket: number
+  attempts: PlanNote[]
+  waits?: number
   surfaceRetries?: number
+  input?: 'pausing' | 'editing' | 'resuming'
+  inFlight?: Promise<DispatchResult>
+  uncertain?: boolean
   continuous: boolean
   feedback: Feedback
   using?: string
@@ -119,6 +158,16 @@ type LiveRun = {
   keyboard?: boolean
   correction?: Correction
   lastDemo?: { bundle: string; afterStep: number; events: Correction['events'] }
+  runId?: string
+  turnId?: string
+  revision?: number
+  actionCount?: number
+  progress?: TaskProgress
+  verifyOnly?: boolean
+  firstActionRequiresConfirm?: boolean
+  resumed?: boolean
+  skillId?: string
+  lastFailure?: string
 }
 type ScopePrompt = { skill: Skill; steps: Step[]; requiredApp: string }
 type Status = Awaited<ReturnType<typeof api.load>>
@@ -135,8 +184,7 @@ function applyTheme(mode: ThemeMode) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
 }
 const msg = (e: unknown) => formatUserError(e)
-const fatalSessionError = (text: string) =>
-  /超时|连接中断|MCP 请求失败|重新连接|目标窗口已关闭/.test(text)
+const fatalSessionError = (text: string) => /超时|连接中断|MCP 请求失败|重新连接|目标窗口已关闭/.test(text)
 
 // Isolated 1-second timer component so ticking elapsed seconds in mini-HUD
 // never re-renders the entire App component tree.
@@ -150,33 +198,6 @@ function MiniTimer({ active, resetKey }: { active: boolean; resetKey: string }) 
   }, [active, resetKey])
   if (!active) return null
   return <span className="mini-timer">{elapsed}s</span>
-}
-
-function Quick() {
-  const [text, set] = useState('')
-  const el = useRef<HTMLInputElement>(null)
-  useEffect(() => api.on('focus-input', () => el.current?.focus()), [])
-  return (
-    <form
-      className="quick"
-      onSubmit={(e) => {
-        e.preventDefault()
-        if (text.trim()) api.submitQuick(text).then(() => set(''))
-      }}
-    >
-      <input
-        autoFocus
-        ref={el}
-        maxLength={1500}
-        placeholder="描述操作…"
-        value={text}
-        onChange={(e) => set(e.target.value)}
-      />
-      <button className="primary send" aria-label="发送任务">
-        <ArrowUp />
-      </button>
-    </form>
-  )
 }
 
 function ModelSettings({
@@ -264,7 +285,10 @@ function App({ status }: { status: Status }) {
   const [showRawDemo, setShowRawDemo] = useState(false)
   const [fuseTarget, setFuseTarget] = useState<Skill>()
   const [hints, setHints] = useState<Record<number, { name: string; use: boolean }>>({})
-  const snapshot = useRef<{ after: number; buttons: ButtonHint[] }>({ after: 0, buttons: [] })
+  const snapshot = useRef<{ after: number; buttons: ButtonHint[]; time?: number; rows?: RawRecordedEvent[] }>(
+    { after: 0, buttons: [] },
+  )
+  const demoItems = cleanedDemo?.steps.filter((s) => !s.disabled && s.status !== 'folded') ?? []
   const [target, setTargetState] = useState<Target>()
   const targetRef = useRef<Target | undefined>(undefined)
   const setTarget = (next?: Target) => {
@@ -279,6 +303,8 @@ function App({ status }: { status: Status }) {
   const [adding, setAdding] = useState(false)
   const [stroke, setStroke] = useState<Step>({ kind: 'click', x: 500, y: 500 })
   const [note, annotate] = useState('')
+  const [paramSkill, setParamSkill] = useState<Skill>()
+  const [paramValues, setParamValues] = useState<Record<string, string>>({})
   const [skillRef, chooseSkill] = useState('')
   const [consent, setConsentState] = useState(() => localStorage.getItem('teachdesk.consent') !== '0')
   const setConsent = (v: boolean) => {
@@ -303,18 +329,24 @@ function App({ status }: { status: Status }) {
   const [message, setMessage] = useState('')
   const [withContext, include] = useState(false)
   const [done, setDone] = useState('')
+  const [pendingLearning, setPendingLearning] = useState<{ turnId: string; feedback: Feedback }>()
+  const [resumableTask, setResumableTask] = useState<TaskResumeRecord | null>(null)
+  const resumingRef = useRef(false)
+  const connectingRun = useRef<string | undefined>(undefined)
+  const wsRef = useRef(ws)
+  wsRef.current = ws
   const [activeRun, setActiveRun] = useState(false)
   const [miniDismissed, setMiniDismissed] = useState(false)
   const [hudQuick, setHudQuick] = useState(false)
-  const [hudInput, setHudInput] = useState('')
+  const [hudLines, setHudLines] = useState(1)
   const [supplementOpen, setSupplementOpen] = useState(false)
   const [supplementText, setSupplementText] = useState('')
   const revisionsRef = useRef<string[]>([])
   const [revisionCount, setRevisionCount] = useState(0)
   const [takeoverNote, setTakeoverNote] = useState('')
   const takeoverNoteRef = useRef('')
-  const hudInputRef = useRef<HTMLInputElement>(null)
-  const supplementInputRef = useRef<HTMLInputElement>(null)
+  const hudInputRef = useRef<HTMLTextAreaElement>(null)
+  const supplementInputRef = useRef<HTMLTextAreaElement>(null)
 
   const [threadId, setThreadId] = useState<string>()
   const threadIdRef = useRef<string | undefined>(undefined)
@@ -356,26 +388,36 @@ function App({ status }: { status: Status }) {
   const locked = !!job || busy || recording || supplementOpen
   const frozen = locked || !!draft || !!demo.length
   const canMini = !!job || recording || (activeRun && busy) || supplementOpen
-  const shouldCompact = api.native && !miniDismissed && (canMini || hudQuick)
+  const shouldCompact = !scopePrompt && !paramSkill && api.native && !miniDismissed && (canMini || hudQuick)
   const hudHeight =
     hudQuick && !canMini
-      ? done
-        ? 156
-        : 108
+      ? 110 + (message || done ? 30 : 0) + 20 * (hudLines - 1)
       : supplementOpen || teaching === 'latched'
         ? 222
         : 162
 
   useEffect(() => {
-    void api.setCompactMode(shouldCompact, {
-      height: hudHeight,
-      focus: (hudQuick && !canMini) || supplementOpen,
-    })
-  }, [shouldCompact, hudHeight, hudQuick, canMini, supplementOpen])
+    const el = supplementOpen ? supplementInputRef.current : hudInputRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const lines = Math.max(1, Math.min(3, Math.ceil((el.scrollHeight - 12) / 20)))
+    el.style.height = lines * 20 + 14 + 'px'
+    setHudLines(lines)
+  }, [supplementOpen, supplementText, task, shouldCompact, canMini])
 
   useEffect(() => {
-    if (hudQuick && !canMini) setTimeout(() => hudInputRef.current?.focus(), 40)
-  }, [hudQuick, canMini])
+    void api.setCompactMode(shouldCompact, {
+      height: hudHeight,
+      focus: (hudQuick && !canMini && !done) || supplementOpen,
+    })
+  }, [shouldCompact, hudHeight, hudQuick, canMini, supplementOpen, !!done])
+
+  useEffect(() => {
+    if (shouldCompact && hudQuick && !canMini && !done) {
+      const timer = setTimeout(() => hudInputRef.current?.focus(), 40)
+      return () => clearTimeout(timer)
+    }
+  }, [hudQuick, canMini, done, shouldCompact])
 
   useEffect(() => {
     if (supplementOpen) setTimeout(() => supplementInputRef.current?.focus(), 40)
@@ -450,31 +492,131 @@ function App({ status }: { status: Status }) {
     }))
   }
 
-  function recordTurn(taskText: string, steps: Step[], status: Turn['status'], summary: string) {
-    const active = live.current
+  function buildTaskBody(
+    active: LiveRun,
+    taskText: string,
+    steps: Step[],
+    opts?: {
+      checkpoint?: string
+      lastFailure?: string
+      terminalStatus?: 'done' | 'blocked' | 'stopped' | 'error'
+      terminalSummary?: string
+    },
+  ): TaskResumeBody {
+    const progress = active.progress
+    const targetNow = targetRef.current
+    const checkpoint = opts?.checkpoint ?? active.checkpoint ?? progress?.checkpoint
+    const task = sanitizeProgressText(taskText, 1500)
+    const revisions = revisionsRef.current.slice(-6).map((r) => sanitizeProgressText(r, 600))
+    const changed = (raw: string, clean: string) => raw.replace(/\s+/g, ' ').trim() !== clean
+    const failure = opts?.lastFailure || active.lastFailure
+    return {
+      threadId: threadIdRef.current,
+      turnId: active.turnId || uid(),
+      task: task || '桌面任务',
+      revisions: revisions.filter(Boolean),
+      redacted:
+        !!active.redacted ||
+        changed(taskText, task) ||
+        revisions.some((r, i) => changed(revisionsRef.current[i], r)),
+      scope: active.scope ?? (globalMode ? 'global' : 'window'),
+      ...(targetNow ? { target: { name: targetNow.name, bundle: targetNow.bundle } } : {}),
+      ...(active.skillId ? { skillId: active.skillId, skillVersion: active.skillVersion } : {}),
+      stages: progress?.stages ?? [],
+      currentStage: progress?.current ?? 0,
+      ...(checkpoint ? { checkpoint: sanitizeProgressText(checkpoint, 160) } : {}),
+      actionCount: Math.max(active.actionCount ?? 0, steps.length),
+      waitCount: active.waits ?? 0,
+      recentSteps: [],
+      recentKinds: [...(active.previousKinds ?? []), ...steps.map((s) => s.kind)].slice(-MAX_RECENT_STEPS),
+      verifyOnly: !!active.verifyOnly,
+      ...(failure ? { lastReason: sanitizeProgressText(failure, 120) } : {}),
+      ...(opts?.terminalStatus ? { terminalStatus: opts.terminalStatus } : {}),
+      ...(opts?.terminalSummary ? { terminalSummary: sanitizeProgressText(opts.terminalSummary, 500) } : {}),
+    }
+  }
+
+  async function syncTaskResume(
+    active: LiveRun | undefined,
+    status: TaskResumeStatus,
+    taskText: string,
+    steps: Step[],
+    opts?: {
+      checkpoint?: string
+      lastFailure?: string
+      terminalStatus?: 'done' | 'blocked' | 'stopped' | 'error'
+      terminalSummary?: string
+    },
+  ): Promise<TaskResumeRecord | null> {
+    if (!active?.runId || active.revision === undefined) return null
+    const rec = await api.taskUpdate(
+      p.id,
+      active.runId,
+      active.revision,
+      status,
+      buildTaskBody(active, taskText, steps, opts),
+    )
+    if (!rec?.body || rec.revision !== active.revision + 1) throw Error('任务断点写入失败')
+    active.revision = rec.revision
+    active.actionCount = rec.body.actionCount
+    active.pending = rec.body.pending
+    active.checkpoint = rec.body.checkpoint
+    return rec
+  }
+
+  function recordTurn(
+    taskText: string,
+    steps: Step[],
+    status: Turn['status'],
+    summary: string,
+    opts?: {
+      turnId?: string
+      threadId?: string
+      revisions?: string[]
+      skipLive?: boolean
+      actionCount?: number
+    },
+  ): Workspace {
+    const active = opts?.skipLive ? undefined : live.current
+    const turnId = opts?.turnId || active?.turnId || uid()
+    const revisions = (opts?.revisions ?? revisionsRef.current).slice()
     if (active) {
-      const outcome = settle(p, active.feedback, status === 'done')
+      const evidence = active.feedback
+      if (p.learning && status === 'done' && (evidence.candidates.length || evidence.used.size)) {
+        setPendingLearning({
+          turnId,
+          feedback: {
+            ...evidence,
+            corrected: new Set(),
+            used: new Set([...evidence.used].filter((id) => !evidence.corrected.has(id))),
+          },
+        })
+      }
+      const outcome = settle(p, evidence, false)
       if (outcome.experiences) patch(outcome)
       endLive()
     }
     const cleanTask = taskText.trim() || '桌面任务'
     const turn: Turn = {
-      id: uid(),
+      id: turnId,
       at: Date.now(),
       task: cleanTask,
+      ...(revisions.length ? { revisions } : {}),
       app: targetRef.current?.name || (globalMode ? '自动模式' : undefined),
       steps,
+      actionCount: opts?.actionCount ?? active?.actionCount ?? steps.length,
       status,
       summary,
     }
-    const currentId = threadIdRef.current || uid()
-    if (!threadIdRef.current) selectThread(currentId)
-    setWs((w) => ({
+    const currentId = opts?.threadId || threadIdRef.current || uid()
+    if (!opts?.threadId && !threadIdRef.current) selectThread(currentId)
+    const applyTurn = (w: Workspace): Workspace => ({
       ...w,
       projects: w.projects.map((q) => {
         if (q.id !== p.id) return q
         const list = q.threads ?? []
         const existing = list.find((t) => t.id === currentId)
+        if (list.some((thread) => thread.turns.some((t) => t.id === turnId))) return q
         const updated: Thread = existing
           ? { ...existing, updatedAt: turn.at, turns: [...existing.turns, turn].slice(-30) }
           : {
@@ -488,11 +630,77 @@ function App({ status }: { status: Status }) {
           threads: [updated, ...list.filter((t) => t.id !== currentId)].slice(0, 50),
         }
       }),
-    }))
+    })
+    const nextWs = applyTurn(wsRef.current)
+    wsRef.current = nextWs
+    setWs(applyTurn)
+    return nextWs
   }
+
+  async function finishTaskRun(taskText: string, steps: Step[], status: Turn['status'], summary: string) {
+    const active = live.current
+    const runId = active?.runId
+    if (active?.runId && active.revision !== undefined) {
+      await syncTaskResume(active, status === 'done' ? 'completed' : 'failed', taskText, steps, {
+        lastFailure: status === 'done' ? undefined : summary,
+        terminalStatus: status,
+        terminalSummary: summary,
+      })
+    }
+    if (live.current !== active) return
+    const nextWs = recordTurn(taskText, steps, status, summary, { turnId: active?.turnId })
+    runMeta.current.active = false
+    if (runId) {
+      await api.save(nextWs)
+      await api.taskClear(p.id, { runId })
+      setResumableTask((cur) => (cur?.runId === runId ? null : cur))
+    }
+  }
+
+  useEffect(() => {
+    let alive = true
+    setResumableTask(null)
+    void Promise.resolve()
+      .then(() => (alive ? api.taskLoad(p.id) : null))
+      .then(async (rec) => {
+        if (!alive || !rec) return
+        if (rec.status === 'completed' || rec.status === 'failed') {
+          const summary =
+            rec.body.terminalSummary ||
+            rec.body.lastReason ||
+            (rec.status === 'completed' ? '任务已完成' : '任务已结束')
+          const nextWs = recordTurn(
+            rec.body.task,
+            rec.body.recentSteps,
+            rec.body.terminalStatus ?? (rec.status === 'completed' ? 'done' : 'error'),
+            summary,
+            {
+              turnId: rec.body.turnId,
+              threadId: rec.body.threadId,
+              revisions: rec.body.revisions,
+              skipLive: true,
+              actionCount: rec.body.actionCount,
+            },
+          )
+          await api.save(nextWs)
+          await api.taskClear(p.id, { runId: rec.runId })
+          if (alive) setResumableTask(null)
+          return
+        }
+        setResumableTask(rec)
+      })
+      .catch((e) => {
+        if (alive) notify(msg(e))
+      })
+    return () => {
+      alive = false
+    }
+  }, [p.id])
 
   function removeThread(id: string) {
     if (threadIdRef.current === id) selectThread(undefined)
+    void api.taskClear(p.id, { threadId: id }).catch(() => {})
+    setResumableTask((cur) => (cur?.body.threadId === id ? null : cur))
     setWs((w) => ({
       ...w,
       projects: w.projects.map((q) =>
@@ -523,50 +731,91 @@ function App({ status }: { status: Status }) {
 
   async function openSupplement() {
     const active = live.current
-    if (!active || !runMeta.current.active || supplementOpen) return
+    if (!active || active.release || !runMeta.current.active || active.input) return
+    active.input = 'pausing'
+    const token = ++seq.current
     setMiniDismissed(false)
-    setSupplementOpen(true)
-    setSupplementText('')
+    setActiveRun(true)
+    setBusy(true)
+    setWaiting('正在暂停')
     setJob(undefined)
-    seq.current++
-    setBusy(false)
-    setWaiting('已暂停，等待补充要求')
     try {
-      await api.liveControl('pause_for_input', active.ticket)
+      const deadline = performance.now() + 45000
+      while (true) {
+        const status = await api.liveControl<{ pending?: boolean }>('pause_for_input', active.ticket)
+        if (token !== seq.current) return
+        if (!status?.pending) break
+        if (performance.now() > deadline) throw Error('等待桌面操作结束超时')
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        if (token !== seq.current) return
+      }
+      await active.inFlight?.catch(() => {})
+      if (token !== seq.current) return
+      active.input = 'editing'
+      setSupplementText('')
+      setSupplementOpen(true)
+      setBusy(false)
+      setWaiting('')
     } catch (e) {
+      if (token !== seq.current) return
+      cancel()
       notify(msg(e))
     }
   }
 
-  async function resumeAfterSupplement(extra?: string) {
+  function resumeAfterSupplement(extra?: string) {
     const active = live.current
+    if (!active || active.input !== 'editing' || !runMeta.current.active) return
+    active.input = 'resuming'
     setSupplementOpen(false)
     setSupplementText('')
-    if (!active || !runMeta.current.active) return
     if (extra?.trim()) {
+      active.progress = undefined
+      active.checkpoint = undefined
       revisionsRef.current = [...revisionsRef.current, extra.trim()].slice(-6)
       setRevisionCount(revisionsRef.current.length)
-      patch({}, '补充要求', extra.trim())
     }
     setActiveRun(true)
-    void work('应用补充要求', async (token) => {
-      const resumed = await api.liveControl<{ ticket: number }>('resume_from_input', active.ticket)
-      if (token !== seq.current) {
-        void api.liveControl('disarm', resumed.ticket)
-        return
-      }
-      active.ticket = resumed.ticket
-      active.surfaceRetries = 0
-      active.using = undefined
-      setWaiting('正在重新观察窗口…')
-      const shot = await observe(token)
-      const meta = runMeta.current
-      await think(token, meta.task, meta.steps, shot, active.continuous)
-    })
+    void work(
+      '应用补充要求',
+      async (token) => {
+        const resumed = await api.liveControl<{ ticket: number }>('resume_from_input', active.ticket)
+        if (token !== seq.current) {
+          void api.liveControl('disarm', resumed.ticket)
+          return
+        }
+        active.ticket = resumed.ticket
+        active.input = undefined
+        active.surfaceRetries = 0
+        active.using = undefined
+        active.interrupted = undefined
+        setWaiting('正在重新观察窗口')
+        const shot = await observe(token)
+        const meta = runMeta.current
+        await think(
+          token,
+          meta.task,
+          meta.steps,
+          shot,
+          active.continuous && !active.uncertain,
+          undefined,
+          active.uncertain ? 'unknown' : undefined,
+        )
+      },
+      true,
+    )
   }
 
   function handleHudToggle() {
+    if (teaching || live.current?.release) {
+      setMiniDismissed(false)
+      return
+    }
     if (runMeta.current.active && live.current) {
+      if (supplementOpen) {
+        supplementInputRef.current?.focus()
+        return
+      }
       void openSupplement()
       return
     }
@@ -575,7 +824,9 @@ function App({ status }: { status: Status }) {
       return
     }
     setMiniDismissed(false)
+    if (hudQuick) void api.setCompactMode(true, { height: hudHeight, focus: true })
     setHudQuick(true)
+    setMessage('')
     setDone('')
     setTimeout(() => hudInputRef.current?.focus(), 40)
   }
@@ -583,46 +834,44 @@ function App({ status }: { status: Status }) {
   const callbacks = useRef({
     signal: (_e: LiveSignal) => {},
     stop: () => {},
-    quick: (_s: string) => {},
+    dismissInput: (): boolean => false,
     hudToggle: () => {},
   })
   callbacks.current = {
     signal: liveSignal,
     stop: () => cancel(),
     hudToggle: handleHudToggle,
-    quick: (s) => {
-      if (runMeta.current.active && live.current) {
-        void openSupplement().then(() => setSupplementText(s))
-        return
+    dismissInput: () => {
+      if (paramSkill) {
+        setParamSkill(undefined)
+        setParamValues({})
+        return true
       }
-      if (locked || demo.length || draft || menu) {
-        notify('请先结束当前操作')
-        return
+      if (scopePrompt) {
+        setScopePrompt(undefined)
+        return true
       }
-      setPage(0)
-      setDrawer(false)
-      setTask(s)
-      chooseSkill('')
-      setDone('')
-      notify('任务已填入')
+      if (supplementOpen) {
+        resumeAfterSupplement()
+        return true
+      }
+      if (hudQuick && !canMini) {
+        setHudQuick(false)
+        return true
+      }
+      return false
     },
   }
 
   useEffect(() => {
     const liveEvents = api.on<LiveSignal>('live-teach', (signal) => callbacks.current.signal(signal))
     const a = api.on('stop', () => callbacks.current.stop())
-    const b = api.on<string>('quick-task', (s) => callbacks.current.quick(s))
     const c = api.on('hud-toggle', () => callbacks.current.hudToggle())
     function escape(e: KeyboardEvent) {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return
       if (e.key === 'Escape') {
-        if (supplementOpen) {
+        if (callbacks.current.dismissInput()) {
           e.preventDefault()
-          void resumeAfterSupplement()
-          return
-        }
-        if (hudQuick && !canMini) {
-          e.preventDefault()
-          setHudQuick(false)
           return
         }
         setWinPop(false)
@@ -647,11 +896,10 @@ function App({ status }: { status: Status }) {
     return () => {
       liveEvents?.()
       a?.()
-      b?.()
       c?.()
       window.removeEventListener('keydown', escape)
     }
-  }, [supplementOpen, hudQuick, canMini])
+  }, [])
 
   function endLive() {
     const active = live.current
@@ -676,6 +924,7 @@ function App({ status }: { status: Status }) {
       return
     }
     if (active.release) return
+    active.input = undefined
     const released = new Promise<void>((resolve) => {
       active.release = resolve
     })
@@ -718,6 +967,8 @@ function App({ status }: { status: Status }) {
         if (events.length && active.using) active.feedback.corrected.add(active.using)
         active.using = undefined
         const userNote = takeoverNoteRef.current.trim().slice(0, 140)
+        active.progress = undefined
+        active.checkpoint = undefined
         active.correction = {
           events,
           interrupted: active.interrupted,
@@ -736,7 +987,15 @@ function App({ status }: { status: Status }) {
         setWaiting('正在观察窗口…')
         const shot = await observe(token)
         const meta = runMeta.current
-        await think(token, meta.task, meta.steps, shot, active.continuous)
+        await think(
+          token,
+          meta.task,
+          meta.steps,
+          shot,
+          active.continuous && !active.uncertain,
+          undefined,
+          active.uncertain ? 'unknown' : undefined,
+        )
       },
       true,
     )
@@ -754,6 +1013,7 @@ function App({ status }: { status: Status }) {
 
   function cancel() {
     setMenu(false)
+    setParamSkill(undefined)
     setScopePrompt(undefined)
     setActiveRun(false)
     setMiniDismissed(false)
@@ -762,13 +1022,24 @@ function App({ status }: { status: Status }) {
     revisionsRef.current = []
     setRevisionCount(0)
     seq.current++
+    if (connectingRun.current) {
+      const runId = connectingRun.current
+      connectingRun.current = undefined
+      void api.taskClear(p.id, { runId }).catch((e) => notify(msg(e)))
+      setResumableTask((cur) => (cur?.runId === runId ? null : cur))
+    }
     if (runMeta.current.active) {
+      const activeRunId = live.current?.runId
       recordTurn(runMeta.current.task, runMeta.current.steps, 'stopped', '已手动停止')
+      if (activeRunId) {
+        void api.taskClear(p.id, { runId: activeRunId }).catch(() => {})
+        setResumableTask((cur) => (cur?.runId === activeRunId ? null : cur))
+      }
       runMeta.current = { task: '', steps: [], active: false, failures: 0 }
     }
     if (recording) {
       setRecording(false)
-      snapshot.current = { after: 0, buttons: [] }
+      clearDemo()
     }
     if (locked || connected) {
       api.stop()
@@ -811,10 +1082,15 @@ function App({ status }: { status: Status }) {
     seq.current++
     disconnect()
     clearDemo()
+    setGlobalMode(true)
+    setParamSkill(undefined)
+    setParamValues({})
+    setScopePrompt(undefined)
     selectThread(undefined)
     setTarget(undefined)
     setWs({ current: id, projects: added ? [...ws.projects, added] : ws.projects })
     setTask('')
+    setPendingLearning(undefined)
     include(false)
     setMenu(false)
     setDrawer(false)
@@ -828,10 +1104,21 @@ function App({ status }: { status: Status }) {
     if (!targetProj || targetProj.standalone) return
     const nextCurrent = ws.current === id ? globalSpace.id : ws.current
     if (ws.current === id) {
+      seq.current++
       disconnect()
       clearDemo()
+      setGlobalMode(true)
+      setParamSkill(undefined)
+      setParamValues({})
+      setScopePrompt(undefined)
+      selectThread(undefined)
+      setTask('')
+      setDone('')
+      setPendingLearning(undefined)
       setTarget(undefined)
     }
+    void api.taskClear(id).catch(() => {})
+    setResumableTask((cur) => (cur?.projectId === id ? null : cur))
     setWs({ current: nextCurrent, projects: ws.projects.filter((q) => q.id !== id) })
     notify('已删除项目')
   }
@@ -850,6 +1137,7 @@ function App({ status }: { status: Status }) {
 
   async function work(label: string, fn: (id: number) => Promise<void>, takeover = false) {
     if (busy && !takeover) return
+    setPendingLearning(undefined)
     const token = ++seq.current
     setBusy(true)
     setWaiting(label)
@@ -859,17 +1147,46 @@ function App({ status }: { status: Status }) {
     } catch (e) {
       if (token === seq.current) {
         const text = msg(e)
+        const raw = e instanceof Error ? e.message : String(e)
         if ((e instanceof Error ? e.message : String(e)) === 'LIVE_INTERRUPTED' && live.current && !takeover)
           return
+        let resumableSaved: TaskResumeRecord | null = null
         if (runMeta.current.active) {
-          recordTurn(runMeta.current.task, runMeta.current.steps, 'error', text)
-          runMeta.current = { task: '', steps: [], active: false, failures: 0 }
+          const active = live.current
+          if (active?.runId && active.revision !== undefined) {
+            // Dispatch may have committed in Rust even if its IPC reply never arrived.
+            const cls = classifyInterruption(e, active.pending)
+            try {
+              if (!cls.resumable) {
+                await finishTaskRun(runMeta.current.task, runMeta.current.steps, 'error', text)
+              } else {
+                active.verifyOnly = !!(active.verifyOnly || active.uncertain || active.pending)
+                active.lastFailure = cls.reason
+                resumableSaved = await syncTaskResume(
+                  active,
+                  active.verifyOnly ? 'needs_verify' : 'interrupted',
+                  runMeta.current.task,
+                  runMeta.current.steps,
+                )
+              }
+            } catch {
+              resumableSaved = await api.taskLoad(p.id).catch(() => null)
+            }
+            if (token !== seq.current) return
+            endLive()
+            if (resumableSaved && !['completed', 'failed'].includes(resumableSaved.status))
+              setResumableTask(resumableSaved)
+            runMeta.current = { task: '', steps: [], active: false, failures: 0 }
+          } else {
+            recordTurn(runMeta.current.task, runMeta.current.steps, 'error', text)
+            runMeta.current = { task: '', steps: [], active: false, failures: 0 }
+          }
         }
         setRecording(false)
         setJob(undefined)
-        notify(text)
+        notify(resumableSaved ? `${text}（可点击「继续任务」恢复）` : text)
         patch({}, label, text)
-        if (label === '连接 DSH' || fatalSessionError(text)) disconnect()
+        if (label === '连接 DSH' || fatalSessionError(raw) || raw.includes('请先连接目标窗口')) disconnect()
       }
     } finally {
       if (token === seq.current) {
@@ -883,7 +1200,7 @@ function App({ status }: { status: Status }) {
   async function observe(
     id: number,
     t = targetRef.current,
-    isGlobal = globalMode,
+    isGlobal = live.current?.scope ? live.current.scope === 'global' : globalMode,
     withImage = showPreviewRef.current,
   ) {
     const endPerf = startPerf('ui.observe')
@@ -905,7 +1222,13 @@ function App({ status }: { status: Status }) {
 
   function connectWindow(t = target) {
     if (!t) return
-    if (connected && !globalMode && t.id === target?.id) {
+    if (
+      connected &&
+      !globalMode &&
+      t.id === target?.id &&
+      t.pid === target?.pid &&
+      t.bundle === target.bundle
+    ) {
       disconnect()
       return
     }
@@ -949,11 +1272,12 @@ function App({ status }: { status: Status }) {
   }
 
   function pickWindow(w: Target) {
-    if (!globalMode && target?.id === w.id) return
+    if (!globalMode && target?.id === w.id && target?.pid === w.pid) return
     disconnect()
     setDone('')
     setGlobalMode(false)
     setTarget(w)
+    if (p.allowed === w.bundle) connectWindow(w)
   }
 
   function grantWindow(t = target) {
@@ -964,6 +1288,20 @@ function App({ status }: { status: Status }) {
       p.allowed === t.bundle ? '已撤销授权' : '已授权应用',
       t.name,
     )
+    if (p.allowed !== t.bundle) {
+      // Persist this explicit grant before native verification, including on fast IPC.
+      void work('连接 DSH', async (token) => {
+        setWinPop(false)
+        await api.save({
+          ...ws,
+          projects: ws.projects.map((q) => (q.id === p.id ? { ...q, allowed: t.bundle } : q)),
+        })
+        if (token !== seq.current) return
+        await api.desktop('connect', p.id, t)
+        if (token !== seq.current) return
+        setConnected(true)
+      })
+    }
   }
 
   async function replan(token: number, previous: Job, continuous: boolean, change: SurfaceChange) {
@@ -975,7 +1313,10 @@ function App({ status }: { status: Status }) {
       )
     active.using = undefined
     active.interrupted = undefined
-    if (uncertain) active.continuous = false
+    if (uncertain) {
+      active.continuous = false
+      active.uncertain = true
+    }
     setActiveRun(true)
     setJob(undefined)
     setWaiting('界面已变化，正在重新观察')
@@ -990,31 +1331,120 @@ function App({ status }: { status: Status }) {
     await think(token, previous.title, previous.history, shot, continuous && !uncertain, undefined, change)
   }
 
+  async function verifyButton(token: number, name: string, next?: Step) {
+    setWaiting('核对「' + name + '」')
+    for (const delay of [0, 120, 270, 550, 900]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+      if (token !== seq.current) return false
+      const check = await api.desktop<ReadyCheck>(
+        'check_ready',
+        p.id,
+        globalMode ? undefined : targetRef.current,
+      )
+      if (token !== seq.current) return false
+      if (check?.ready !== true || check.foreground !== true) throw Error('目标窗口已失焦，已停止核对')
+      if (check.surfaceChanged) {
+        if (next && next.kind !== 'button' && next.kind !== 'switch')
+          throw Error('界面已变化，已停止后续步骤')
+        await observe(token)
+      }
+      if (token !== seq.current) return false
+      const controls = await api.desktop<ButtonHint[]>(
+        'buttons',
+        p.id,
+        globalMode ? undefined : targetRef.current,
+      )
+      if (token !== seq.current) return false
+      if (controls.filter((b) => b.name === name).length === 1) return true
+    }
+    throw Error('未找到唯一的「' + name + '」，请核对上一步结果')
+  }
+
   async function dispatchStep(token: number, currentJob: Job, continuous: boolean): Promise<void> {
     if (token !== seq.current || !runMeta.current.active) return
     const active = live.current
+    const scopedTarget = (active?.scope ? active.scope === 'global' : globalMode)
+      ? undefined
+      : targetRef.current
     const step = currentJob.steps[0]
     const remaining = currentJob.steps.slice(1)
     const hasMore = remaining.length > 0
-    setWaiting('正在执行 · ' + describe(step, true))
+    setWaiting('正在执行')
     const endExec = startPerf('ui.execute')
-    const res = await api.desktop<DispatchResult>(
-      'execute',
-      p.id,
-      globalMode ? undefined : targetRef.current,
-      { action: step, ticket: active?.ticket },
-    )
+    const actionId = currentJob.ai && active?.runId ? uid() : undefined
+    const actionOrdinal =
+      currentJob.ai && active?.runId ? (active.actionCount ?? currentJob.history.length) + 1 : undefined
+    const pending = api.desktop<DispatchResult>('execute', p.id, scopedTarget, {
+      action: step,
+      ticket: active?.ticket,
+      ...(currentJob.ai && active?.runId
+        ? {
+            runId: active.runId,
+            actionId,
+            actionOrdinal,
+            taskRevision: active.revision,
+            verifyOnly: !!active.verifyOnly,
+          }
+        : {}),
+    })
+    if (active) active.inFlight = pending
+    let res: DispatchResult
+    try {
+      res = await pending
+    } catch (error) {
+      if (active && token !== seq.current && String(error) !== 'LIVE_INTERRUPTED') {
+        active.uncertain = true
+        active.continuous = false
+      }
+      throw error
+    } finally {
+      if (active?.inFlight === pending) active.inFlight = undefined
+    }
     endExec({ kind: step.kind, ai: currentJob.ai, remaining: remaining.length })
+    if (active && typeof res?._taskRevision === 'number') active.revision = res._taskRevision
+    if (active && typeof res?._actionCount === 'number') active.actionCount = res._actionCount
     if (token !== seq.current) {
-      if (active && active === live.current && active.release && res?.dispatched)
-        runMeta.current.steps = [...currentJob.history, step]
+      if (active && active === live.current && (active.release || active.input)) {
+        if (res?.dispatched === true) {
+          runMeta.current.steps = [...currentJob.history, step]
+          if (step.kind === 'switch' && res.target) setTarget(res.target)
+        } else if (res?.dispatched !== false || res.outcomeUnknown) {
+          active.uncertain = true
+          active.continuous = false
+          active.verifyOnly = true
+          active.firstActionRequiresConfirm = true
+        }
+      }
       return
     }
-    if (res?.surfaceChanged && res.outcomeUnknown) return replan(token, currentJob, continuous, 'unknown')
+    if (res?.surfaceChanged && res.outcomeUnknown) {
+      if (active?.runId) {
+        const saved = await api.taskLoad(p.id)
+        if (token !== seq.current) return
+        if (saved?.runId === active.runId) active.pending = saved.body.pending
+      }
+      if (active) {
+        active.verifyOnly = true
+        active.firstActionRequiresConfirm = true
+        active.continuous = false
+      }
+      return replan(token, currentJob, false, 'unknown')
+    }
     if (res?.surfaceChanged && res.dispatched === false)
       return replan(token, currentJob, continuous, 'not_dispatched')
     if (res?.dispatched !== true) throw Error('操作未派发，已停止执行')
-    if (active) active.surfaceRetries = 0
+    if (active) {
+      active.surfaceRetries = 0
+      active.uncertain = false
+      active.firstActionRequiresConfirm = false
+    }
+    if (active?.interrupted && currentJob.plannedView)
+      noteDispatch(
+        active.attempts,
+        actionOrdinal ?? currentJob.history.length + 1,
+        active.interrupted,
+        currentJob.plannedView,
+      )
     if (active?.using) active.feedback.used.add(active.using)
     if (step.kind === 'switch') {
       if (!res.target) throw Error('未识别目标窗口，已停止执行')
@@ -1024,6 +1454,7 @@ function App({ status }: { status: Status }) {
     patch({}, activeName, '已批准并派发 · ' + describe(step, true))
     const history = [...currentJob.history, step]
     runMeta.current.steps = history
+    if (active) active.actionCount = Math.max(active.actionCount ?? 0, history.length)
 
     // Adaptive wait based on action type instead of a fixed 250ms sleep.
     const delay = stepDelayMs(step, hasMore && step.kind !== 'switch')
@@ -1032,19 +1463,21 @@ function App({ status }: { status: Status }) {
     endWait({ kind: step.kind, delayMs: delay })
     if (token !== seq.current) return
 
+    const expected = currentJob.checks?.[currentJob.history.length]
+    if (expected && !(await verifyButton(token, expected, remaining[0]))) return
     if (hasMore) {
       if (!targetRef.current) throw Error('目标窗口已断开，已停止执行')
-      const check = await api.desktop<ReadyCheck>(
-        'check_ready',
-        p.id,
-        globalMode ? undefined : targetRef.current,
-        { ticket: active?.ticket },
-      )
+      const check = await api.desktop<ReadyCheck>('check_ready', p.id, scopedTarget, {
+        ticket: active?.ticket,
+      })
       if (token !== seq.current) return
-      if (check?.ready !== true || check.foreground !== true)
-        throw Error('目标窗口已变化或失焦，已停止执行')
-      if (check.surfaceChanged === false) {
-        const nextJob = { ...currentJob, steps: remaining, history }
+      if (check?.ready !== true || check.foreground !== true) throw Error('目标窗口已变化或失焦，已停止执行')
+      // A named action can be resolved afresh on the new surface, unlike a stale coordinate.
+      const canRelocate = check.surfaceChanged === true && !currentJob.ai && remaining[0].kind === 'button'
+      if (canRelocate) await observe(token)
+      if (token !== seq.current) return
+      if (check.surfaceChanged === false || canRelocate) {
+        const nextJob = { ...currentJob, plannedView: undefined, steps: remaining, history }
         setJob(nextJob)
         if (continuous) await dispatchStep(token, nextJob, true)
         return
@@ -1067,7 +1500,22 @@ function App({ status }: { status: Status }) {
       await observe(token).catch(() => {})
       if (token !== seq.current) return
     }
-    const summary = '已派发 ' + history.length + ' 步，请核对结果'
+    const summary = expected ? '已核对「' + expected + '」' : '已派发 ' + history.length + ' 步，请核对结果'
+    if (currentJob.skillId)
+      patch({
+        skills: p.skills.map((s) =>
+          s.id === currentJob.skillId
+            ? {
+                ...s,
+                stats: {
+                  runs: (s.stats?.runs ?? 0) + 1,
+                  successes: (s.stats?.successes ?? 0) + (expected ? 1 : 0),
+                  lastRunAt: Date.now(),
+                },
+              }
+            : s,
+        ),
+      })
     recordTurn(currentJob.title, history, 'done', summary)
     runMeta.current = { task: '', steps: [], active: false, failures: 0 }
     setJob(undefined)
@@ -1085,28 +1533,20 @@ function App({ status }: { status: Status }) {
     surfaceChange?: SurfaceChange,
   ): Promise<void> {
     if (token !== seq.current) return
-    if (history.length >= MAX_TASK_ACTIONS) {
-      const summary = '已达到 ' + MAX_TASK_ACTIONS + ' 步上限，请检查目标窗口后继续。'
-      recordTurn(title, history, 'stopped', summary)
-      runMeta.current = { task: '', steps: [], active: false, failures: 0 }
-      setDone(summary)
-      setTask('')
-      setJob(undefined)
-      return
-    }
     setWaiting('正在判断下一步…')
+    const isGlobal = live.current?.scope ? live.current.scope === 'global' : globalMode
     const needWins =
-      globalMode && (!history.length || !targetRef.current || history[history.length - 1]?.kind === 'switch')
-    const liveWins = needWins ? await api.windows().catch(() => choices) : globalMode ? choices : undefined
+      isGlobal && (!history.length || !targetRef.current || history[history.length - 1]?.kind === 'switch')
+    const liveWins = needWins ? await api.windows().catch(() => choices) : isGlobal ? choices : undefined
     if (token !== seq.current) return
     if (needWins && liveWins) setChoices(liveWins)
     const priorTurns = (threads.find((t) => t.id === threadIdRef.current)?.turns ?? [])
       .slice(-3)
-      .map((t) => ({ task: t.task, summary: t.summary }))
+      .map((t) => ({ task: [t.task, ...(t.revisions ?? [])].join('\n').slice(-1800), summary: t.summary }))
     const reasoningEffort = selectReasoningEffort({
       failures: runMeta.current.failures,
       history,
-      hasSkill: !!selectedSkill,
+      hasSkill: !!live.current?.reference,
     })
     const endPlan = startPerf('ui.plan')
     const active = live.current
@@ -1116,34 +1556,68 @@ function App({ status }: { status: Status }) {
     const revisions = revisionsRef.current
     const recallQuery = revisions.length ? revisions[revisions.length - 1] : title
     const experiences = active ? recall(p, currentTarget, recallQuery, active.feedback) : []
-    const raw = await api.plan(
-      {
-        ...context(p, title, currentTarget, history, selectedSkill, {
-          globalMode,
-          windows: liveWins,
-          priorTurns,
-          reasoningEffort,
-          checkpoint,
-          revisions,
-        }),
-        ...(experiences.length ? { experiences } : {}),
-        ...(surfaceChange ? { surfaceChange } : {}),
-        ...(correction ? { correction } : {}),
-        ...(!correction && lastDemo && lastDemo.bundle === currentTarget?.bundle
-          ? { lastCorrection: { afterStep: lastDemo.afterStep, events: lastDemo.events } }
-          : {}),
-      },
-      shot,
-      p.id,
-      active?.ticket,
-    )
+    const actionCount = Math.max(history.length, active?.actionCount ?? 0)
+    if (active?.uncertain) active.verifyOnly = true
+    const resumeCtx =
+      active?.resumed || active?.verifyOnly
+        ? buildResumeContext(undefined, {
+            pending: active.verifyOnly ? active.pending : undefined,
+            verifyOnly: !!active.verifyOnly,
+            resumed: !!active.resumed,
+            actionCount,
+          })
+        : undefined
+    const planPayload = fitPayloadBudget({
+      ...context(p, title, currentTarget, history, active?.reference, {
+        globalMode: isGlobal,
+        windows: liveWins,
+        priorTurns,
+        reasoningEffort,
+        waits: active?.waits,
+        recentAttempts: active?.attempts,
+        checkpoint,
+        revisions,
+        actionCount,
+        taskProgress: active?.progress,
+        verifyOnly: active?.verifyOnly,
+      }),
+      ...(resumeCtx
+        ? {
+            resumeContext: {
+              ...resumeCtx,
+              ...(active?.redacted ? { redacted: true } : {}),
+              ...(active?.lastFailure ? { lastReason: sanitizeProgressText(active.lastFailure, 120) } : {}),
+            },
+          }
+        : {}),
+      ...(experiences.length ? { experiences } : {}),
+      ...(surfaceChange ? { surfaceChange } : {}),
+      ...(correction ? { correction } : {}),
+      ...(!correction && lastDemo && lastDemo.bundle === currentTarget?.bundle
+        ? { lastCorrection: { afterStep: lastDemo.afterStep, events: lastDemo.events } }
+        : {}),
+    })
+    const raw = await api.plan(planPayload, shot, p.id, active?.ticket)
     if (token !== seq.current) return
-    const { response, lesson, usedExperience } = readPlan(raw)
+    const { response, lesson, usedExperience, progress } = readPlan(raw)
+    if (
+      shot.unbound &&
+      ('done' in response ||
+        'verified' in response ||
+        ('actions' in response && response.action.kind !== 'switch'))
+    )
+      throw Error('请先选择原目标窗口')
+    if (active?.completionRetry && !('done' in response)) throw Error('阶段进度仍未确认，请核对当前界面')
+    if ('verified' in response && !active?.verifyOnly) throw Error('未请求核对，请重新观察')
+    if (active?.verifyOnly && ('actions' in response || 'blocked' in response)) {
+      throw Error('上一步可能已执行，请核对原窗口后再继续')
+    }
     if (active) {
+      if (progress) active.progress = mergeProgress(active.progress, progress)
       if (currentTarget && correction?.events.length)
         active.lastDemo = {
           bundle: currentTarget.bundle,
-          afterStep: history.length,
+          afterStep: actionCount,
           events: correction.events,
         }
       if (currentTarget && correction?.learn) {
@@ -1158,23 +1632,99 @@ function App({ status }: { status: Status }) {
       effort: reasoningEffort,
       batchSize: 'actions' in response ? response.actions.length : 0,
     })
+    if ('verified' in response) {
+      if (!active?.runId || active.revision === undefined || !shot.observationId) throw Error('核对画面无效')
+      const reviewed = await api.taskReview(
+        p.id,
+        active.runId,
+        active.revision,
+        active.ticket,
+        shot.observationId,
+      )
+      if (token !== seq.current || live.current !== active) return
+      if (reviewed?.status !== 'running' || reviewed.revision !== active.revision + 1)
+        throw Error('核对请求已过期')
+      active.revision = reviewed.revision
+      active.verifyOnly = false
+      active.pending = undefined
+      active.uncertain = false
+      active.firstActionRequiresConfirm = true
+      active.checkpoint = undefined
+      return think(token, title, history, await observe(token), false)
+    }
+    if ('done' in response && hasContradictoryDone(response, active?.progress) && active) {
+      if (active.completionRetry) throw Error('仍有未完成阶段，请核对当前界面')
+      active.completionRetry = true
+      active.verifyOnly = true
+      await syncTaskResume(active, 'needs_verify', title, history)
+      if (token !== seq.current) return
+      return think(
+        token,
+        title,
+        history,
+        await observe(token),
+        continuous,
+        '请从当前界面逐项核对未完成阶段，完成时更新全部阶段状态',
+      )
+    }
+    const limit =
+      planLimit(response, actionCount, active?.waits ?? 0) ??
+      ('actions' in response &&
+      active &&
+      repeatingClick(active.attempts, history, response.action, shot.viewStamp, actionCount)
+        ? '连续点击后界面没有变化，已停止重复操作。'
+        : undefined)
+    if (limit) {
+      await finishTaskRun(title, history, 'stopped', limit)
+      runMeta.current = { task: '', steps: [], active: false, failures: 0 }
+      setDone(limit)
+      setTask('')
+      setJob(undefined)
+      return
+    }
+    if ('wait' in response) {
+      if (!active) throw Error('任务已停止')
+      active.waits = (active.waits ?? 0) + 1
+      await syncTaskResume(active, active.verifyOnly ? 'needs_verify' : 'running', title, history, {
+        checkpoint,
+      })
+      setWaiting('等待界面就绪')
+      await new Promise((resolve) => setTimeout(resolve, 800))
+      if (token !== seq.current || live.current !== active) return
+      await think(token, title, history, await observe(token), continuous, checkpoint, surfaceChange)
+      return
+    }
     if ('actions' in response) {
+      if (active) {
+        active.completionRetry = false
+        await syncTaskResume(active, 'running', title, history, {
+          checkpoint: response.checkpoint ?? '',
+        })
+      }
+      if (token !== seq.current || live.current !== active) return
+      const needConfirm = !!active?.firstActionRequiresConfirm
       const nextJob: Job = {
         title,
-        steps: response.actions.slice(0, MAX_TASK_ACTIONS - history.length),
+        plannedView: shot.viewStamp,
+        steps: response.actions,
         checkpoint: response.checkpoint,
-        reason: surfaceChange === 'unknown' ? '上一步结果未确认，请核对。' + response.reason : response.reason,
+        reason:
+          needConfirm && !active?.resumed
+            ? '已核对上一步，请确认。' + response.reason
+            : needConfirm && active?.resumed
+              ? '任务已恢复，请确认下一步。' + response.reason
+              : response.reason,
         ai: true,
         history,
         paused: false,
       }
       setJob(nextJob)
-      if (continuous && !(shot.unbound && history.length)) {
+      if (continuous && !needConfirm && !(shot.unbound && history.length)) {
         await dispatchStep(token, nextJob, true)
       }
     } else {
-      const info = 'done' in response ? response.done : '已停止 · ' + response.blocked
-      recordTurn(title, history, 'done' in response ? 'done' : 'blocked', info)
+      const info = 'done' in response ? '模型报告 · ' + response.done : '已停止 · ' + response.blocked
+      await finishTaskRun(title, history, 'done' in response ? 'done' : 'blocked', info)
       runMeta.current = { task: '', steps: [], active: false, failures: 0 }
       setDone(info)
       setTask('')
@@ -1184,6 +1734,8 @@ function App({ status }: { status: Status }) {
   }
 
   function runSkillUnified(s: Skill, steps: Step[], forceGlobal = false) {
+    if (s.semanticSteps?.some((item) => item.target?.role === 'drag'))
+      throw Error('技能含未支持的拖动，请先编辑相应步骤')
     const scope = forceGlobal || globalMode ? 'global' : 'window'
     const launch = resolveSkillLaunchPlan(s, steps, {
       scope,
@@ -1200,18 +1752,22 @@ function App({ status }: { status: Status }) {
       })
       return
     }
+    const checks = launch.steps.map((step) => s.semanticSteps?.[steps.indexOf(step)]?.verifyButton)
+    if (api.windowsHost && (checks.some(Boolean) || steps.some((s) => s.kind === 'button')))
+      throw Error('该技能需要按名称定位控件，请在 macOS 运行或调整技能')
+    const enqueue = () => queue(s.name, launch.steps, true, { checks, skillId: s.id }, scope === 'global')
     if (forceGlobal && !globalMode) {
       disconnect()
       setTarget(undefined)
       setGlobalMode(true)
     }
-    if ((forceGlobal || globalMode) && !connected) {
+    if ((forceGlobal || globalMode) && (!connected || (forceGlobal && !globalMode))) {
       void work('连接 DSH', async (token) => {
         await api.desktop('connect_global', p.id)
         if (seq.current !== token) return
         setTarget(undefined)
         setConnected(true)
-        queue(s.name, launch.steps, true)
+        enqueue()
       })
       return
     }
@@ -1220,11 +1776,16 @@ function App({ status }: { status: Status }) {
         await api.desktop('connect', p.id, target)
         if (seq.current !== token) return
         setConnected(true)
-        queue(s.name, launch.steps, true)
+        enqueue()
       })
       return
     }
-    queue(s.name, launch.steps)
+    if (scope === 'window' && !allowed) {
+      setHudQuick(false)
+      setWinPop(true)
+      throw Error('请先授权所选应用')
+    }
+    enqueue()
   }
 
   function start(overrideText?: string) {
@@ -1232,19 +1793,31 @@ function App({ status }: { status: Status }) {
     if (locked) return
     if (!text && selectedSkill) {
       try {
-        runSkillUnified(selectedSkill, selectedSkill.versions.at(-1)!)
+        const steps = selectedSkill.versions.at(-1)!
+        if (params(steps).length) {
+          setParamValues({})
+          setParamSkill(selectedSkill)
+          return
+        }
+        runSkillUnified(selectedSkill, steps)
       } catch (e) {
         notify(msg(e))
       }
       return
     }
     if (!text) return
-    if (!globalMode && (!connected || !target)) {
+    if (!globalMode && (!target || !allowed)) {
+      setHudQuick(false)
       setWinPop(true)
-      notify('请先在左上角选择并连接目标窗口')
+      notify('请先选择并授权目标窗口')
+      return
+    }
+    if (selectedSkill && !cloud) {
+      notify('使用自然语言调整技能时请选择 DeepSeek Flash')
       return
     }
     if (cloud) {
+      if (resumableTask) return notify('请先继续或放弃未完成任务')
       if (!keyReady) {
         notify('请先在设置中填写 DeepSeek API Key')
         return
@@ -1253,12 +1826,21 @@ function App({ status }: { status: Status }) {
         notify('请先在设置中开启「允许读屏」')
         return
       }
+      setResumableTask(null)
       revisionsRef.current = []
       setRevisionCount(0)
       runMeta.current = { task: text, steps: [], active: true, failures: 0 }
       setActiveRun(true)
       setMiniDismissed(false)
+      const runId = uid()
+      const turnId = uid()
+      const skillId = selectedSkill?.id
       void work(connected ? '分析任务' : '连接 DSH', async (token) => {
+        if (!globalMode && target && !connected) {
+          await api.desktop('connect', p.id, target)
+          if (seq.current !== token) return
+          setConnected(true)
+        }
         if (globalMode && !connected) {
           await api.desktop('connect_global', p.id)
           if (seq.current !== token) return
@@ -1266,12 +1848,40 @@ function App({ status }: { status: Status }) {
           setConnected(true)
           patch({}, '已开启全局模式', '按需切换常规桌面应用')
         }
-        const arm = await api.liveControl<{ ticket: number; registered: boolean }>('arm', undefined, liveKey)
+        const version = selectedSkill ? await skillVersion(selectedSkill) : undefined
+        if (token !== seq.current) return
+        const arm = await api.liveControl<{ ticket: number; registered: boolean }>(
+          'arm',
+          undefined,
+          liveKey,
+          { project: p.id, runId },
+        )
         if (seq.current !== token) {
           void api.liveControl('disarm', arm.ticket)
           return
         }
-        live.current = { ticket: arm.ticket, continuous: autoRun, feedback: feedback() }
+        if (!threadIdRef.current) selectThread(uid())
+        const active: LiveRun = {
+          attempts: [],
+          ticket: arm.ticket,
+          continuous: autoRun,
+          feedback: feedback(),
+          runId,
+          turnId,
+          actionCount: 0,
+          skillId,
+          skillVersion: version,
+          reference: selectedSkill,
+          scope: globalMode ? 'global' : 'window',
+        }
+        live.current = active
+        const created = await api.taskCreate(p.id, runId, 'running', buildTaskBody(active, text, []))
+        if (seq.current !== token) {
+          void api.taskClear(p.id, { runId })
+          return
+        }
+        if (created?.runId !== runId || created.revision !== 1) throw Error('无法创建任务断点')
+        active.revision = created.revision
         setArmed(arm.registered ? 'key' : 'button')
         await think(token, text, [], await observe(token, targetRef.current, globalMode), autoRun)
       })
@@ -1281,16 +1891,34 @@ function App({ status }: { status: Status }) {
         return
       }
       try {
-        queue(text, [localTask(text)])
+        const step = localTask(text)
+        if (!connected && !globalMode && target) {
+          void work('连接 DSH', async (token) => {
+            await api.desktop('connect', p.id, target)
+            if (seq.current !== token) return
+            setConnected(true)
+            queue(text, [step], true)
+          })
+        } else queue(text, [step])
       } catch (e) {
         notify(msg(e))
       }
     }
   }
 
-  function queue(title: string, steps: Step[], ready = connected) {
-    if (!ready || (!globalMode && !target)) throw Error('请先在左上角连接目标窗口或开启全局模式')
-    const safe = validate(steps)
+  function queue(
+    title: string,
+    steps: Step[],
+    ready = connected,
+    skill?: Pick<Job, 'skillId' | 'checks'>,
+    isGlobal = globalMode,
+  ) {
+    if (!ready || (!isGlobal && !targetRef.current)) throw Error('请先在左上角连接目标窗口或开启全局模式')
+    // A full-length skill can have an additional app preparation step.
+    const safe =
+      steps.length === MAX_SKILL_STEPS + 1 && steps[0]?.kind === 'switch'
+        ? [...validate(steps.slice(0, 1)), ...validate(steps.slice(1))]
+        : validate(steps)
     runMeta.current = { task: title, steps: [], active: true, failures: 0 }
     setMiniDismissed(false)
     setPage(0)
@@ -1298,6 +1926,7 @@ function App({ status }: { status: Status }) {
     setDone('')
     setJob({
       title,
+      ...skill,
       steps: safe,
       history: [],
       reason: '请确认目标窗口和焦点仍然正确。',
@@ -1306,10 +1935,135 @@ function App({ status }: { status: Status }) {
     })
   }
 
+  async function discardResumableTask(rec: TaskResumeRecord) {
+    try {
+      await api.taskClear(rec.projectId, { runId: rec.runId })
+    } catch (e) {
+      return notify(msg(e))
+    }
+    setResumableTask((cur) => (cur?.runId === rec.runId ? null : cur))
+    notify('已放弃未完成任务')
+  }
+
+  async function resumeTask(rec: TaskResumeRecord) {
+    if (locked || resumingRef.current) return
+    if (rec.projectId !== p.id) return notify('未完成任务不属于当前项目')
+    if (!keyReady) return notify('请先在设置中填写 DeepSeek API Key')
+    if (!consent) return notify('请先在设置中开启「允许读屏」')
+    resumingRef.current = true
+    const isGlobal = rec.body.scope === 'global'
+    try {
+      await work('恢复任务', async (token) => {
+        const expected = rec.body.target?.bundle
+        const requiresSelection =
+          isGlobal &&
+          ((!expected && (rec.body.pending || rec.body.actionCount > 0)) ||
+            (rec.body.pending?.kind === 'switch' && rec.body.pending.state !== 'dispatched'))
+        if (requiresSelection && !targetRef.current) {
+          setWinPop(true)
+          throw Error('请选择上次操作的窗口，再继续核对')
+        }
+        let bound: Target | undefined
+        if (expected || !isGlobal || requiresSelection) {
+          const wins = await api.windows()
+          if (token !== seq.current) return
+          setChoices(wins)
+          const matches = wins.filter(
+            (w) => w.bundle === (requiresSelection ? targetRef.current?.bundle : expected),
+          )
+          const chosen = targetRef.current
+          bound =
+            matches.find((w) => chosen && chosen.id === w.id && chosen.pid === w.pid) ??
+            (matches.length === 1 ? matches[0] : undefined)
+          if (!bound || (!isGlobal && p.allowed !== bound.bundle)) {
+            setWinPop(true)
+            throw Error('请先选择并授权原目标窗口后再继续任务')
+          }
+        }
+        const skill = p.skills.find((s) => s.id === rec.body.skillId && s.approved)
+        const reference =
+          skill && rec.body.skillVersion && (await skillVersion(skill)) === rec.body.skillVersion
+            ? skill
+            : undefined
+        if (token !== seq.current) return
+        if (rec.body.skillId && !reference) notify('原技能已变更，按当前界面重新规划')
+        connectingRun.current = rec.runId
+        const claimed = await api.taskClaim(p.id, rec.runId, rec.revision)
+        if (token !== seq.current) return
+        const b = claimed.body
+        setConnected(false)
+        await api.desktop(isGlobal ? 'connect_global' : 'connect', p.id, bound)
+        if (token !== seq.current) return
+        setGlobalMode(isGlobal)
+        setTarget(bound)
+        setConnected(true)
+        const arm = await api.liveControl<{ ticket: number; registered: boolean }>(
+          'arm',
+          undefined,
+          liveKey,
+          { project: p.id, runId: claimed.runId },
+        )
+        if (token !== seq.current) {
+          void api.liveControl('disarm', arm.ticket)
+          return
+        }
+        setResumableTask(null)
+        connectingRun.current = undefined
+        selectThread(b.threadId)
+        revisionsRef.current = b.revisions ?? []
+        setRevisionCount(revisionsRef.current.length)
+        runMeta.current = { task: b.task, steps: [], active: true, failures: 0 }
+        setActiveRun(true)
+        setMiniDismissed(false)
+        live.current = {
+          attempts: [],
+          ticket: arm.ticket,
+          continuous: false,
+          feedback: feedback(),
+          runId: claimed.runId,
+          turnId: b.turnId,
+          revision: claimed.revision,
+          scope: b.scope,
+          actionCount: b.actionCount,
+          waits: b.waitCount,
+          checkpoint: b.checkpoint,
+          previousKinds: b.recentKinds,
+          progress: b.stages.length
+            ? { stages: b.stages, current: b.currentStage, checkpoint: b.checkpoint }
+            : undefined,
+          pending: b.pending,
+          verifyOnly: b.verifyOnly || claimed.status === 'needs_verify',
+          firstActionRequiresConfirm: true,
+          resumed: true,
+          skillId: b.skillId,
+          skillVersion: b.skillVersion,
+          reference,
+          redacted: b.redacted,
+          lastFailure: b.lastReason,
+        }
+        setArmed(arm.registered ? 'key' : 'button')
+        const shot = await observe(token, bound, isGlobal)
+        await think(token, b.task, [], shot, false, b.checkpoint)
+      })
+    } finally {
+      resumingRef.current = false
+      connectingRun.current = undefined
+      if (!live.current && wsRef.current.current === p.id) {
+        const latest = await api.taskLoad(p.id).catch(() => undefined)
+        if (latest !== undefined && !live.current && wsRef.current.current === p.id)
+          setResumableTask(latest && !['completed', 'failed'].includes(latest.status) ? latest : null)
+      }
+    }
+  }
+
   function approve(continuous = false) {
     if (!job || job.paused || (!globalMode && !target) || busy) return
     const currentJob = job
-    if (live.current) live.current.continuous = continuous || autoRun
+    if (live.current) {
+      live.current.continuous = continuous || autoRun
+      live.current.uncertain = false
+      live.current.firstActionRequiresConfirm = false
+    }
     void work('执行操作', async (token) => {
       await dispatchStep(token, currentJob, continuous || autoRun)
     })
@@ -1324,22 +2078,53 @@ function App({ status }: { status: Status }) {
     }
   }
 
-  function receiveEvents(rawRows: RawRecordedEvent[], buttonsOverride?: ButtonHint[]) {
-    const cleaned = cleanRecording(rawRows, buttonsOverride ?? snapshot.current.buttons, api.appLabel)
-    const activeSteps = cleaned.steps.filter((s) => !s.disabled && s.status !== 'folded').map((s) => s.step)
-    const { after, buttons } = snapshot.current
-    if (activeSteps.length > after) {
-      const name = suggestButton(activeSteps[after], buttons)
-      if (name) setHints((h) => ({ ...h, [after]: { name, use: false } }))
-      snapshot.current = { after: activeSteps.length, buttons: [] }
+  // Bind a pre-action snapshot to a single event, never to the whole recording.
+  function receiveEvents(rawRows: RawRecordedEvent[]) {
+    const prev = snapshot.current
+    const rows = prev.rows?.slice() ?? []
+    if (rows.length === rawRows.length) return false
+    const first = rows.length
+    for (let i = first; i < rawRows.length; i++) {
+      const event = { ...rawRows[i] }
+      if (
+        !event.button &&
+        i === first &&
+        event.kind === 'click' &&
+        prev.buttons.length &&
+        (prev.time === undefined || performance.now() - prev.time < 1800)
+      ) {
+        const match = cleanRecording([{ ...event, window: undefined }], prev.buttons).steps[0]?.target
+        if (match?.name && match.bounds) event.button = { name: match.name, rect: match.bounds }
+      }
+      rows.push(event)
     }
-    setCleanedDemo(cleaned)
-    setDemo(activeSteps.slice(0, 20))
-    return activeSteps.length > after
+    snapshot.current = { after: rows.length, buttons: [], rows }
+    const cleaned = cleanRecording(rows, [], api.appLabel)
+    applyDemo(cleaned)
+    return true
+  }
+
+  function applyDemo(cleaned: CleanedRecording) {
+    const kept = cleaned.steps.filter((item) => !item.disabled && item.status !== 'folded')
+    const nextHints: Record<number, { name: string; use: boolean }> = {}
+    kept.forEach((s, i) => {
+      if (s.step.kind === 'click' && s.target?.name && !api.windowsHost) {
+        const source = cleaned.rawEvents[s.rawIndices?.[0] ?? -1]
+        const prior = hints[demoItems.findIndex((row) => row.id === s.id)]
+        nextHints[i] = { name: s.target.name, use: prior?.use ?? !!source?.window }
+      }
+    })
+    setHints(nextHints)
+    setCleanedDemo({
+      ...cleaned,
+      keptCount: kept.length,
+      foldedCount: cleaned.steps.filter((x) => x.status === 'folded').length,
+    })
+    setDemo(kept.map((s) => s.step))
   }
 
   function toggleRecord() {
-    if (!globalMode && !target) {
+    if (!globalMode && (!target || !allowed)) {
       setWinPop(true)
       notify('请先在左上角选择并授权目标窗口')
       return
@@ -1350,13 +2135,14 @@ function App({ status }: { status: Status }) {
       if (!recording) {
         const buttons = globalMode ? [] : await scanButtons()
         if (seq.current !== id) return
-        snapshot.current = { after: 0, buttons }
+        snapshot.current = { after: 0, buttons, time: performance.now() }
+        setDemo([])
         setHints({})
         setCleanedDemo(undefined)
         setShowRawDemo(false)
         setAdding(false)
       }
-      const events = (await api.record(p.id, recTarget, recording ? 'stop' : 'start')) as unknown as RawRecordedEvent[]
+      const events = await api.record(p.id, recTarget, recording ? 'stop' : 'start')
       if (seq.current !== id) return
       receiveEvents(events)
       if (recording && !events.length) notify('没有录到操作，可手动补充步骤')
@@ -1370,17 +2156,22 @@ function App({ status }: { status: Status }) {
     let active = true
     const token = seq.current
     let timer = 0
+    let atLimitSince = 0
     async function poll() {
       try {
-        const rows = (await api.record(
-          p.id,
-          globalMode ? undefined : target!,
-          'poll',
-        )) as unknown as RawRecordedEvent[]
+        const rows = await api.record(p.id, globalMode ? undefined : target!, 'poll')
         if (!active || token !== seq.current) return
         const changed = receiveEvents(rows)
         const nonUp = rows.filter((r) => r.kind !== 'up').length
-        if (nonUp >= 55) {
+        if (nonUp >= MAX_SKILL_STEPS && !atLimitSince) atLimitSince = performance.now()
+        if (
+          (nonUp >= MAX_SKILL_STEPS &&
+            (rows.at(-1)?.kind !== 'click' || performance.now() - atLimitSince >= 2000)) ||
+          rows.length >= 2 * MAX_SKILL_STEPS
+        ) {
+          const finalRows = await api.record(p.id, globalMode ? undefined : target!, 'stop')
+          if (!active || token !== seq.current) return
+          receiveEvents(finalRows)
           setRecording(false)
           snapshot.current = { after: 0, buttons: [] }
           notify('已达到单次录制上限，自动停止')
@@ -1389,7 +2180,7 @@ function App({ status }: { status: Status }) {
         if (changed && connected && !globalMode) {
           const buttons = await scanButtons()
           if (!active || token !== seq.current) return
-          snapshot.current = { after: snapshot.current.after, buttons }
+          snapshot.current = { ...snapshot.current, buttons, time: performance.now() }
         }
         timer = window.setTimeout(poll, 350)
       } catch (e) {
@@ -1411,15 +2202,14 @@ function App({ status }: { status: Status }) {
     const nextSteps = cleanedDemo.steps.map((s) =>
       s.id === stepId ? { ...s, disabled: false, status: 'kept' as const } : s,
     )
-    const activeSteps = nextSteps.filter((s) => !s.disabled && s.status !== 'folded').map((s) => s.step)
-    setCleanedDemo({
-      ...cleanedDemo,
-      steps: nextSteps,
-      keptCount: activeSteps.length,
-      foldedCount: nextSteps.filter((s) => s.status === 'folded' || s.disabled).length,
-    })
-    setDemo(activeSteps.slice(0, 20))
-    notify('已恢复步骤')
+    applyDemo({ ...cleanedDemo, steps: nextSteps })
+  }
+
+  function removeDemoStep(index: number) {
+    const item = demoItems[index]
+    if (cleanedDemo && item) {
+      applyDemo({ ...cleanedDemo, steps: cleanedDemo.steps.filter((s) => s !== item) })
+    } else setDemo(demo.filter((_, i) => i !== index))
   }
 
   function finish() {
@@ -1428,21 +2218,33 @@ function App({ status }: { status: Status }) {
       const chosen = demo.map((s, i) =>
         s.kind === 'click' && hints[i]?.use ? { kind: 'button', name: hints[i].name } : s,
       )
+      if (cleanedDemo?.steps.some((item) => item.target?.role === 'drag'))
+        throw Error('录制包含拖动或未完成的按压，请先检查并移除该操作')
       const validSteps = validate(chosen, true)
       const activeSemantic: SemanticStep[] = validSteps.map((step, i) => {
-        const matched = cleanedDemo?.steps.filter((x) => !x.disabled && x.status !== 'folded')[i]
+        const matched = demoItems[i]
+        const locator =
+          step.kind === 'click' && hints[i] && !hints[i].use
+            ? { fallbackPoint: matched?.target?.fallbackPoint }
+            : matched?.target
         return {
           id: matched?.id || `step-${i + 1}`,
-          intent: describeSemanticStep(step, matched?.target, api.appLabel),
+          intent:
+            matched?.reason && step.kind === 'click' && matched.intent.startsWith('双击')
+              ? matched.intent
+              : describeSemanticStep(step, locator, api.appLabel),
           step,
-          target: matched?.target,
-          confidence: step.kind === 'button' || step.kind === 'switch' ? 'high' : matched?.confidence ?? 'medium',
+          target: locator,
+          confidence:
+            step.kind === 'button' || step.kind === 'switch' ? 'high' : (matched?.confidence ?? 'medium'),
           status: matched?.status === 'suspect' ? 'suspect' : 'kept',
           reason: matched?.reason,
         }
       })
 
       if (fuseTarget) {
+        if (!globalMode && fuseTarget.bundle !== '*' && fuseTarget.bundle !== target?.bundle)
+          throw Error('目标应用不同，请另存为新技能')
         const { skill: updated, summary } = fuseDemoIntoSkill(
           fuseTarget,
           validSteps,
@@ -1452,11 +2254,7 @@ function App({ status }: { status: Status }) {
         const noteText = summary.parameterized.length
           ? `已融合示范并生成参数 ${summary.parameterized.join('、')}，请审核启用`
           : `已融合示范（第 ${summary.versionCount} 版），请审核启用`
-        patch(
-          { skills: [updated, ...p.skills.filter((x) => x.id !== updated.id)] },
-          '融合示范',
-          updated.name + ' · ' + noteText,
-        )
+        // Do not overwrite the approved version until the editor is explicitly saved.
         setDraft(updated)
         clearDemo()
         setPage(2)
@@ -1464,7 +2262,9 @@ function App({ status }: { status: Status }) {
         return
       }
 
-      const title = globalMode ? '全局操作示范' : target!.name + ' 操作示范'
+      const firstApp = activeSemantic.find((s) => s.step.kind === 'switch')?.target?.appName ?? target?.name
+      const action = activeSemantic.find((s) => s.step.kind === 'button')?.intent
+      const title = ([firstApp, action].filter(Boolean).join(' · ') || '操作示范').slice(0, 80)
       const bundle = globalMode ? '*' : target!.bundle
       const skill = newSkill(title, validSteps, bundle, note, activeSemantic)
       patch({ skills: [skill, ...p.skills] }, '示范教学', '已生成 ' + validSteps.length + ' 步草稿')
@@ -1477,7 +2277,9 @@ function App({ status }: { status: Status }) {
   }
 
   const contextPreview =
-    showContext && cloud && connected && target ? context(p, task, target, [], selectedSkill) : undefined
+    showContext && cloud && connected && target
+      ? context(p, task, target, [], selectedSkill, { globalMode })
+      : undefined
 
   const takeoverButton = armed && (
     <button
@@ -1500,25 +2302,27 @@ function App({ status }: { status: Status }) {
     </button>
   )
 
+  function hudKey(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      if (!e.repeat) e.currentTarget.form?.requestSubmit()
+    }
+  }
+
   if (shouldCompact) {
-    const stepNo = job ? job.history.length + 1 : 1
+    const stepNo = job ? (live.current?.actionCount ?? job.history.length) + 1 : 1
+    const stageLabel = activeStageLabel(live.current?.progress)
     const targetName = target?.name || (globalMode ? '自动模式' : 'TeachDesk')
-    const canSupplement = !!live.current && runMeta.current.active && !recording && !teaching
+    const canSupplement =
+      !!live.current && !live.current.input && runMeta.current.active && !recording && !teaching
     return (
       <div className="mini-shell">
         <header className={'mini-bar' + (isMacNative ? ' mac' : '')} data-tauri-drag-region>
           <span
             className={
               'mini-dot ' +
-              (teaching
-                ? 'teaching'
-                : supplementOpen
-                  ? 'wait'
-                  : recording
-                    ? 'rec'
-                    : busy
-                      ? 'live'
-                      : 'wait')
+              (teaching ? 'teaching' : supplementOpen ? 'wait' : recording ? 'rec' : busy ? 'live' : 'wait')
             }
           />
           {target?.icon && <img className="app-icon" src={target.icon} alt="" />}
@@ -1529,6 +2333,7 @@ function App({ status }: { status: Status }) {
           <MiniTimer active={busy || recording} resetKey={waiting + (recording ? 'r' : '')} />
           <button
             className="flat icon"
+            disabled={supplementOpen}
             title="展开主窗口"
             aria-label="展开主窗口"
             onClick={() => {
@@ -1543,37 +2348,51 @@ function App({ status }: { status: Status }) {
         <div className="mini-body">
           {hudQuick && !canMini ? (
             <>
-              {done && (
-                <div className="mini-sub">
-                  <span>{done}</span>
+              {(message || done) && (
+                <div role="status" className="mini-sub" title={message || done}>
+                  {message || done}
                 </div>
               )}
               <form
                 className="mini-input-row"
                 onSubmit={(e) => {
                   e.preventDefault()
-                  const text = hudInput.trim()
-                  if (!text) return
-                  setHudInput('')
-                  setTask(text)
-                  start(text)
+                  if (task.trim() || selectedSkill) {
+                    setMessage('')
+                    start()
+                  }
                 }}
               >
-                <input
+                {availableSkills.length > 0 && (
+                  <select
+                    aria-label="悬浮技能"
+                    value={selectedSkill?.id ?? ''}
+                    onChange={(e) => chooseSkill(e.target.value)}
+                  >
+                    <option value="">技能</option>
+                    {availableSkills.map((s) => (
+                      <option value={s.id} key={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <textarea
                   ref={hudInputRef}
                   aria-label="悬浮任务输入"
+                  rows={1}
                   maxLength={1500}
-                  placeholder={done ? '继续补充下一步…' : '告诉 TeachDesk 要做什么…'}
-                  value={hudInput}
-                  onChange={(e) => setHudInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
-                      e.preventDefault()
-                      setHudQuick(false)
-                    }
-                  }}
+                  placeholder={selectedSkill ? '直接运行或补充要求' : done ? '继续下一步…' : '想让我做什么？'}
+                  value={task}
+                  onChange={(e) => setTask(e.target.value)}
+                  onKeyDown={hudKey}
                 />
-                <button className="primary send" type="submit" aria-label="发送任务" disabled={!hudInput.trim()}>
+                <button
+                  className="primary send"
+                  type="submit"
+                  aria-label="发送任务"
+                  disabled={!task.trim() && !selectedSkill}
+                >
                   <ArrowUp />
                 </button>
               </form>
@@ -1581,28 +2400,24 @@ function App({ status }: { status: Status }) {
           ) : supplementOpen ? (
             <>
               <div className="mini-status">
-                <span>已暂停 · 输入补充要求（将覆盖后续计划）</span>
+                <span>已暂停</span>
               </div>
               <form
                 className="mini-input-row"
                 onSubmit={(e) => {
                   e.preventDefault()
-                  void resumeAfterSupplement(supplementText)
+                  if (supplementText.trim()) resumeAfterSupplement(supplementText)
                 }}
               >
-                <input
+                <textarea
                   ref={supplementInputRef}
+                  rows={1}
                   aria-label="实时补充要求"
                   maxLength={500}
-                  placeholder="例如：不要点第一个，改搜昨天那个文件…"
+                  placeholder="补充要求…"
                   value={supplementText}
                   onChange={(e) => setSupplementText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
-                      e.preventDefault()
-                      void resumeAfterSupplement()
-                    }
-                  }}
+                  onKeyDown={hudKey}
                 />
                 <button className="primary" type="submit" disabled={!supplementText.trim()}>
                   应用
@@ -1618,10 +2433,12 @@ function App({ status }: { status: Status }) {
           ) : recording ? (
             <>
               <div className="mini-status">
-                <span>正在录制 · 已录 {demo.length}/20 步</span>
+                <span>正在录制 · 已录 {demo.length} 步</span>
               </div>
               <div className="mini-sub">
-                {demo.length > 0 ? '最新：' + describe(demo[demo.length - 1], true) : '请切到目标应用直接操作…'}
+                {demo.length > 0
+                  ? '最新：' + describe(demo[demo.length - 1], true)
+                  : '请切到目标应用直接操作…'}
               </div>
               <div className="mini-actions">
                 <button className="stop" onClick={cancel}>
@@ -1665,7 +2482,10 @@ function App({ status }: { status: Status }) {
                 <span>{waiting || '正在执行'}…</span>
               </div>
               <div className="mini-sub">
-                {job ? `第 ${stepNo} 步 · ${describe(job.steps[0], true)}` : task || runMeta.current.task || '准备执行任务'}
+                {(stageLabel ? `${stageLabel} · ` : '') +
+                  (job
+                    ? `第 ${stepNo} 步 · ${job.steps[0].kind === 'type' ? '输入文字' : describeSemanticStep(job.steps[0], undefined, api.appLabel)}`
+                    : task || runMeta.current.task || '准备执行任务')}
               </div>
               <div className="mini-actions">
                 <button className="stop" onClick={cancel}>
@@ -1685,7 +2505,10 @@ function App({ status }: { status: Status }) {
             <>
               <div className="mini-status">
                 <span>
-                  {job.paused ? '已暂停' : `第 ${stepNo} 步`} · {describe(job.steps[0], true)}
+                  {job.paused ? '已暂停' : `第 ${stepNo} 步`} ·{' '}
+                  {job.steps[0].kind === 'type'
+                    ? '输入文字'
+                    : describeSemanticStep(job.steps[0], undefined, api.appLabel)}
                 </span>
               </div>
               <div className="mini-sub">{job.reason}</div>
@@ -1760,7 +2583,13 @@ function App({ status }: { status: Status }) {
               <Globe />
             ) : null}
             <span>
-              {globalMode ? (target ? '自动 · ' + target.name : '自动模式') : target ? target.name : '选择窗口'}
+              {globalMode
+                ? target
+                  ? '自动 · ' + target.name
+                  : '自动模式'
+                : target
+                  ? target.name
+                  : '选择窗口'}
             </span>
             <ChevronDown />
           </button>
@@ -1903,6 +2732,11 @@ function App({ status }: { status: Status }) {
                 {activeThread.turns.map((turn) => (
                   <div key={turn.id} className="turn">
                     <div className="turn-user">{turn.task}</div>
+                    {turn.revisions?.map((revision, i) => (
+                      <div className="turn-user" key={i}>
+                        {revision}
+                      </div>
+                    ))}
                     <div className="turn-reply">
                       <div className={'turn-summary ' + turn.status}>
                         {turn.status === 'done' ? (
@@ -1913,16 +2747,31 @@ function App({ status }: { status: Status }) {
                           <AlertCircle />
                         )}
                         <span>{turn.summary}</span>
+                        {!locked && p.learning && pendingLearning?.turnId === turn.id && (
+                          <button
+                            className="flat"
+                            onClick={() => {
+                              patch(settle(p, pendingLearning.feedback, true))
+                              setPendingLearning(undefined)
+                            }}
+                          >
+                            确认结果并记住
+                          </button>
+                        )}
                       </div>
-                      {turn.steps.length > 0 && (
+                      {(turn.actionCount ?? turn.steps.length) > 0 && (
                         <details className="turn-steps">
                           <summary>
-                            已执行 {turn.steps.length} 步{turn.app ? ' · ' + turn.app : ''}
+                            已执行 {turn.actionCount ?? turn.steps.length} 步
+                            {turn.app ? ' · ' + turn.app : ''}
                           </summary>
                           <div className="turn-steps-list">
+                            {(turn.actionCount ?? 0) > turn.steps.length && (
+                              <div>恢复前已计入 {(turn.actionCount ?? 0) - turn.steps.length} 步</div>
+                            )}
                             {turn.steps.map((s, idx) => (
                               <div key={idx} className="line">
-                                <b>{idx + 1}</b>
+                                <b>{idx + 1 + (turn.actionCount ?? turn.steps.length) - turn.steps.length}</b>
                                 <span>{describe(s)}</span>
                               </div>
                             ))}
@@ -1942,7 +2791,7 @@ function App({ status }: { status: Status }) {
                           <span className="step-meta">
                             {job.paused
                               ? '已暂停'
-                              : `第 ${job.history.length + 1} 步 · ${target?.name || '全局模式'}`}
+                              : `第 ${(live.current?.actionCount ?? job.history.length) + 1} 步 · ${target?.name || '全局模式'}`}
                           </span>
                         </div>
                         <strong>{describe(job.steps[0])}</strong>
@@ -1973,6 +2822,18 @@ function App({ status }: { status: Status }) {
                       </section>
                     )}
                     {busy && <div className="status-pill">{waiting}…</div>}
+                  </div>
+                )}
+                {!locked && !job && resumableTask && (
+                  <div className="resume-bar" role="region" aria-label="未完成任务">
+                    <div className="resume-info">
+                      <strong>未完成任务</strong>
+                      <span>{resumeSummaryText(resumableTask)}</span>
+                    </div>
+                    <button className="primary" onClick={() => void resumeTask(resumableTask)}>
+                      继续任务
+                    </button>
+                    <button onClick={() => void discardResumableTask(resumableTask)}>放弃</button>
                   </div>
                 )}
                 <div ref={chatEnd} />
@@ -2127,6 +2988,19 @@ function App({ status }: { status: Status }) {
           <div className="home">
             <div className="home-inner">
               <h1 className="hero">{job ? '确认操作' : '想做什么？'}</h1>
+
+              {!locked && !job && resumableTask && (
+                <div className="resume-bar" role="region" aria-label="未完成任务">
+                  <div className="resume-info">
+                    <strong>未完成任务</strong>
+                    <span>{resumeSummaryText(resumableTask)}</span>
+                  </div>
+                  <button className="primary" onClick={() => void resumeTask(resumableTask)}>
+                    继续任务
+                  </button>
+                  <button onClick={() => void discardResumableTask(resumableTask)}>放弃</button>
+                </div>
+              )}
 
               {!job && (
                 <section className="composer-card">
@@ -2312,7 +3186,9 @@ function App({ status }: { status: Status }) {
                 <section className="step-card">
                   <div className="row split">
                     <span className="step-meta">
-                      {job.paused ? '已暂停' : `第 ${job.history.length + 1} 步 · ${target?.name || '全局模式'}`}
+                      {job.paused
+                        ? '已暂停'
+                        : `第 ${(live.current?.actionCount ?? job.history.length) + 1} 步 · ${target?.name || '全局模式'}`}
                     </span>
                   </div>
                   <strong>{describe(job.steps[0])}</strong>
@@ -2416,7 +3292,7 @@ function App({ status }: { status: Status }) {
             <div className="page-head">
               <h1>示范教学</h1>
               <div className="row">
-                {canRecord && !recording && demo.length < 20 && (
+                {canRecord && !recording && demo.length < MAX_SKILL_STEPS && (
                   <button className="flat" disabled={busy} onClick={() => setAdding(!adding)}>
                     {adding ? '收起' : '手动添加'}
                   </button>
@@ -2446,7 +3322,7 @@ function App({ status }: { status: Status }) {
             <section className="box stack">
               <h3>
                 {recording
-                  ? `正在记录 · ${globalMode ? '全局自动模式' : target?.name} · ${demo.length}/20`
+                  ? `正在记录 · ${globalMode ? '全局自动模式' : target?.name} · ${demo.length} 步`
                   : demo.length
                     ? `已整理 ${demo.length} 步` +
                       (cleanedDemo && (cleanedDemo.mergedCount > 0 || cleanedDemo.foldedCount > 0)
@@ -2460,10 +3336,17 @@ function App({ status }: { status: Status }) {
                 <div className="row">
                   <StepFields s={stroke} change={setStroke} />
                   <button
-                    disabled={busy || !canRecord || demo.length >= 20}
+                    disabled={busy || !canRecord || demo.length >= MAX_SKILL_STEPS}
                     onClick={() => {
                       try {
-                        setDemo(validate([...demo, stroke], true))
+                        const step = validate([stroke], true)[0]
+                        const row: SemanticStep = {
+                          id: uid(),
+                          intent: describeSemanticStep(step, undefined, api.appLabel),
+                          step,
+                        }
+                        if (cleanedDemo) applyDemo({ ...cleanedDemo, steps: [...cleanedDemo.steps, row] })
+                        else setDemo(validate([...demo, step], true))
                         setAdding(false)
                       } catch (e) {
                         notify(msg(e))
@@ -2478,7 +3361,14 @@ function App({ status }: { status: Status }) {
               {demo.map((step, i) => (
                 <div key={i} className="line taught">
                   <b>{i + 1}</b>
-                  <span>{describe(step)}</span>
+                  <span title={describe(step)}>
+                    {demoItems[i]?.intent ?? describeSemanticStep(step, undefined, api.appLabel)}
+                  </span>
+                  {!recording && (
+                    <button className="flat icon" title="移除步骤" onClick={() => removeDemoStep(i)}>
+                      <X />
+                    </button>
+                  )}
                   {step.kind === 'click' && hints[i] && (
                     <label className="inline hintChoice">
                       <input
@@ -2487,38 +3377,68 @@ function App({ status }: { status: Status }) {
                         disabled={recording || busy}
                         onChange={(e) => setHints({ ...hints, [i]: { ...hints[i], use: e.target.checked } })}
                       />
-                      改用按钮「{hints[i].name}」
+                      按名称定位「{hints[i].name}」
                     </label>
                   )}
                 </div>
               ))}
-              {!recording && cleanedDemo && cleanedDemo.foldedCount > 0 && (
-                <div className="stack">
-                  <button
-                    type="button"
-                    className="quiet-link"
-                    style={{ alignSelf: 'flex-start' }}
-                    onClick={() => setShowRawDemo((v) => !v)}
-                  >
-                    {showRawDemo
-                      ? '收起已折叠操作'
-                      : `查看已折叠操作 (${cleanedDemo.foldedCount} 项，可恢复)`}
-                  </button>
-                  {showRawDemo &&
-                    cleanedDemo.steps
-                      .filter((s) => s.status === 'folded' || s.disabled)
-                      .map((s) => (
-                        <div key={s.id} className="line step-muted">
-                          <span className="grow">
-                            {s.intent} · {s.reason || '已折叠'}
-                          </span>
-                          <button className="flat" onClick={() => restoreFoldedStep(s.id)}>
-                            <RotateCcw />
-                            恢复
-                          </button>
-                        </div>
-                      ))}
-                </div>
+              {!recording && cleanedDemo && (
+                <>
+                  {cleanedDemo.steps
+                    .filter((s) => s.target?.role === 'drag')
+                    .map((s) => (
+                      <div key={s.id} className="line">
+                        <span>{s.intent}</span>
+                        <button
+                          onClick={() =>
+                            applyDemo({
+                              ...cleanedDemo,
+                              steps: cleanedDemo.steps.filter((item) => item !== s),
+                            })
+                          }
+                        >
+                          移除操作
+                        </button>
+                      </div>
+                    ))}
+                  {cleanedDemo.rawCount > 0 && (
+                    <button className="quiet-link" onClick={() => setShowRawDemo((v) => !v)}>
+                      {showRawDemo ? '收起原始操作' : '查看原始操作 · ' + cleanedDemo.rawCount}
+                    </button>
+                  )}
+                  {showRawDemo && (
+                    <div className="stack">
+                      {cleanedDemo.rawEvents.map(
+                        (row, i) =>
+                          row.kind !== 'up' && (
+                            <div className="line step-muted" key={i}>
+                              {row.kind === 'switch'
+                                ? '切换到 ' + (row.name || row.app)
+                                : (row.kind === 'scroll' ? '滚动 ' + row.delta : '点击') +
+                                  ' (' +
+                                  row.x +
+                                  ', ' +
+                                  row.y +
+                                  ')'}
+                            </div>
+                          ),
+                      )}
+                      {cleanedDemo.steps
+                        .filter((s) => s.status === 'folded')
+                        .map((s) => (
+                          <div key={s.id} className="line">
+                            <span>
+                              {s.intent} · {s.reason}
+                            </span>
+                            <button onClick={() => restoreFoldedStep(s.id)}>
+                              <RotateCcw />
+                              恢复
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </>
               )}
               {demo.length > 0 && !recording && (
                 <>
@@ -2532,10 +3452,7 @@ function App({ status }: { status: Status }) {
                     <button onClick={clearDemo}>清空</button>
                     <button
                       onClick={() => {
-                        const keep = { ...hints }
-                        delete keep[demo.length - 1]
-                        setHints(keep)
-                        setDemo(demo.slice(0, -1))
+                        removeDemoStep(demo.length - 1)
                       }}
                     >
                       撤销一步
@@ -2630,7 +3547,8 @@ function App({ status }: { status: Status }) {
                       {api.windowsHost ? '窗口控制' : '辅助功能'} {perms.accessibility ? '已开启' : '未授权'}
                     </span>
                     <span>
-                      {api.windowsHost ? '窗口截图' : '屏幕录制'} {perms.screenRecording ? '已开启' : '未授权'}
+                      {api.windowsHost ? '窗口截图' : '屏幕录制'}{' '}
+                      {perms.screenRecording ? '已开启' : '未授权'}
                     </span>
                   </div>
                   {!api.windowsHost && (
@@ -2654,8 +3572,8 @@ function App({ status }: { status: Status }) {
                 </div>
                 {!api.windowsHost && !perms.screenRecording && (
                   <p>
-                    macOS 选文件弹窗默认隐藏 .teachdesk 目录：点击「定位授权程序」后，直接把 Finder
-                    里选中的 DSH Computer Use.app 拖进「屏幕录制」列表（或在点 + 后按 ⇧⌘. 显示隐藏目录）。
+                    macOS 选文件弹窗默认隐藏 .teachdesk 目录：点击「定位授权程序」后，直接把 Finder 里选中的
+                    DSH Computer Use.app 拖进「屏幕录制」列表（或在点 + 后按 ⇧⌘. 显示隐藏目录）。
                   </p>
                 )}
               </section>
@@ -2692,11 +3610,7 @@ function App({ status }: { status: Status }) {
                 </div>
               </div>
               <label className="inline">
-                <input
-                  type="checkbox"
-                  checked={consent}
-                  onChange={(e) => setConsent(e.target.checked)}
-                />
+                <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
                 <span>允许 DeepSeek Flash 读取当前窗口截图、控件文本与任务信息</span>
               </label>
             </section>
@@ -2793,11 +3707,7 @@ function App({ status }: { status: Status }) {
             {inProject && (
               <section className="box row split">
                 <label className="inline">
-                  <input
-                    type="checkbox"
-                    checked={withContext}
-                    onChange={(e) => include(e.target.checked)}
-                  />
+                  <input type="checkbox" checked={withContext} onChange={(e) => include(e.target.checked)} />
                   导出包含提示词和知识库
                 </label>
                 <button
@@ -2992,6 +3902,47 @@ function App({ status }: { status: Status }) {
         </aside>
       </div>
 
+      {paramSkill && (
+        <div className="overlay" onClick={() => setParamSkill(undefined)}>
+          <form
+            className="modal stack"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault()
+              try {
+                const steps = bind(paramSkill.versions.at(-1)!, paramValues)
+                runSkillUnified(paramSkill, steps)
+                setParamSkill(undefined)
+                setParamValues({})
+              } catch (err) {
+                notify(msg(err))
+              }
+            }}
+          >
+            <h2>{paramSkill.name}</h2>
+            {params(paramSkill.versions.at(-1)!).map((name) => (
+              <label key={name}>
+                {name}
+                <input
+                  required
+                  maxLength={300}
+                  placeholder="输入参数"
+                  value={paramValues[name] || ''}
+                  onChange={(e) => setParamValues({ ...paramValues, [name]: e.target.value })}
+                />
+              </label>
+            ))}
+            <div className="row end">
+              <button type="button" onClick={() => setParamSkill(undefined)}>
+                取消
+              </button>
+              <button type="submit" className="primary">
+                预览步骤
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {/* Scope confirmation modal when launching cross-app skill from WindowBound mode */}
       {scopePrompt && (
         <div className="overlay" onClick={() => setScopePrompt(undefined)}>
@@ -3003,7 +3954,8 @@ function App({ status }: { status: Status }) {
               </button>
             </div>
             <p>
-              技能「{scopePrompt.skill.name}」面向 {scopePrompt.requiredApp}，当前仅锁定了单个窗口。是否切换到全局自动模式并运行？
+              技能「{scopePrompt.skill.name}」面向 {scopePrompt.requiredApp}
+              ，当前仅锁定了单个窗口。是否切换到全局自动模式并运行？
             </p>
             <div className="row end">
               <button onClick={() => setScopePrompt(undefined)}>取消</button>
@@ -3099,9 +4051,7 @@ function App({ status }: { status: Status }) {
 
 applyTheme(readTheme())
 const root = createRoot(document.getElementById('root')!)
-if (api.isQuick) root.render(<Quick />)
-else
-  api
-    .load()
-    .then((status) => root.render(<App status={status} />))
-    .catch((e) => root.render(<p>无法载入项目，已停止自动保存。{msg(e)}</p>))
+api
+  .load()
+  .then((status) => root.render(<App status={status} />))
+  .catch((e) => root.render(<p>无法载入项目，已停止自动保存。{msg(e)}</p>))

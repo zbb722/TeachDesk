@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>悬臂梁 · 静力分析</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      font: 14px system-ui;
+      color: #213549;
+      background: #f3f6f9;
+      min-width: 850px;
+    }
+    header,
+    footer,
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    header {
+      padding: 16px 24px;
+      background: #182c41;
+      color: white;
+    }
+    header span {
+      color: #a9c5db;
+      margin-left: auto;
+      font-size: 12px;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 210px 1fr 234px;
+      gap: 1px;
+      background: #d3dde6;
+      min-height: max(495px, 100vh - 125px);
+    }
+    aside,
+    article,
+    footer {
+      background: white;
+      padding: 20px;
+    }
+    article {
+      display: flex;
+      flex-direction: column;
+      background-color: #f5f8fb;
+      background-image: radial-gradient(#ccd7df 0.8px, transparent 1px);
+      background-size: 18px 18px;
+    }
+    h2 {
+      margin: 0 0 16px;
+      font-size: 16px;
+    }
+    p {
+      margin: 6px 0 12px;
+      color: #576b80;
+      font-size: 13px;
+    }
+    section {
+      margin-bottom: 26px;
+    }
+    button,
+    input {
+      background: white;
+      color: inherit;
+      font: inherit;
+      border: 1px solid #c3d0db;
+      padding: 8px 14px;
+      border-radius: 5px;
+    }
+    button {
+      cursor: pointer;
+    }
+    button[aria-pressed='true'],
+    button:hover:not(:disabled) {
+      background: #e4f3f4;
+      border-color: #16858e;
+      color: #00676e;
+    }
+    button.primary {
+      background: #00777c;
+      border-color: #00777c;
+      color: white;
+    }
+    button:disabled {
+      opacity: 0.43;
+      cursor: default;
+    }
+    aside button {
+      width: 100%;
+      margin-bottom: 7px;
+    }
+    svg {
+      width: 100%;
+      margin: auto;
+      overflow: visible;
+    }
+    #beam {
+      fill: #779eb5;
+      stroke: #2e607d;
+      stroke-width: 1;
+    }
+    .solved #beam {
+      fill: url(#scale);
+    }
+    #mesh {
+      fill: url(#grid);
+    }
+    ol {
+      padding: 0;
+      list-style: none;
+      font:
+        14px ui-monospace,
+        monospace;
+      margin: 0;
+    }
+    li {
+      padding: 8px 4px;
+      border-bottom: 1px solid #e3ebf2;
+      display: flex;
+      justify-content: space-between;
+    }
+    #cases {
+      margin-bottom: 14px;
+      max-height: 325px;
+      overflow: auto;
+    }
+    #legend {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: #ffffffbf;
+      padding: 12px;
+    }
+    #legend i {
+      flex: 1;
+      height: 8px;
+      background: linear-gradient(90deg, #bc5356, #f9c659, #4dc4ad, #4184bf);
+    }
+    footer {
+      border-top: 1px solid #d3dde6;
+      padding: 14px 22px;
+    }
+    #status {
+      margin-right: auto;
+    }
+    dialog {
+      width: 350px;
+      border: none;
+      border-radius: 10px;
+      padding: 24px;
+      color: inherit;
+      box-shadow: 0 18px 65px #1234;
+    }
+    dialog::backdrop {
+      background: #102d4666;
+    }
+    dialog .row {
+      justify-content: flex-end;
+      margin-top: 20px;
+    }
+    input {
+      width: 100%;
+      margin-top: 8px;
+    }
+  </style>
+  <header><b>结构分析</b> / 悬臂梁 &nbsp; L = 500 mm <span>教学模拟 · 数据仅用于交互测试</span></header>
+  <main>
+    <aside>
+      <section id="material">
+        <h2>材料</h2>
+        <button aria-pressed="true" data-value="210">结构钢</button>
+        <button aria-pressed="false" data-value="70">铝合金</button>
+      </section>
+      <section id="size">
+        <h2>网格尺寸</h2>
+        <button aria-pressed="true" data-value="36">粗网格</button>
+        <button aria-pressed="false" data-value="12">细网格</button>
+      </section>
+      <p>约束</p>
+      <b>左端面固定</b>
+    </aside>
+    <article>
+      <div class="row"><b id="label">网格预览</b></div>
+      <svg viewBox="0 0 520 310" aria-label="左侧固定，右端受向下载荷的悬臂梁">
+        <defs>
+          <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+            <path d="M36 0H0V36L36 0" fill="none" stroke="#183f58" stroke-width=".7" />
+          </pattern>
+          <linearGradient id="scale">
+            <stop stop-color="#bc5356" />
+            <stop offset=".33" stop-color="#f9c659" />
+            <stop offset=".66" stop-color="#4dc4ad" />
+            <stop offset="1" stop-color="#4184bf" />
+          </linearGradient>
+        </defs>
+        <path fill="#adc0cd" stroke="#708e9f" d="M18 89l61-35 26 13v144l-61 35-26-13z" />
+        <path fill="#92aaba" d="M18 89l26 13v144l-26-13z" />
+        <path fill="#d0dbe4" d="M18 89l26 13 61-35-26-13z" />
+        <g transform="translate(54 128)">
+          <path fill="#93b8cc" stroke="#46718b" d="M0 0l42-24h396L396 0Z" />
+          <path fill="#416781" d="M396 0l42-24v72l-42 24Z" />
+          <rect id="beam" width="396" height="72" />
+          <rect id="mesh" width="396" height="72" />
+        </g>
+        <path stroke="#ba4b31" stroke-width="4" d="M464 35v55" />
+        <path fill="#ba4b31" d="M454 80h20l-10 20Z" />
+        <text id="force" x="439" y="58" text-anchor="end" fill="#9f371f">0 N</text>
+        <path fill="none" stroke="#6c8799" d="M54 254v16m0-8h396m0-8v16" />
+        <text x="252" y="285" text-anchor="middle" fill="#536c7b">500 mm</text>
+      </svg>
+      <div id="legend">高<i></i>低</div>
+    </article>
+    <aside>
+      <h2>载荷工况</h2>
+      <ol id="cases"></ol>
+      <button id="add">新增工况</button><button id="reset" disabled>清空工况</button>
+    </aside>
+  </main>
+  <footer>
+    <output id="status">等待添加工况</output><button id="run" class="primary" disabled>运行分析</button
+    ><button id="view" disabled>查看报告</button>
+  </footer>
+  <dialog id="edit">
+    <form>
+      <h2>新增工况</h2>
+      <label>端部载荷 (N)<input id="load" type="number" min="1" max="10000" required autofocus /></label>
+      <div class="row">
+        <button type="button" onclick="this.closest('dialog').close()">取消</button
+        ><button class="primary">应用载荷</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="confirm">
+    <h2>检查设置</h2>
+    <p id="summary"></p>
+    <div class="row">
+      <button onclick="this.closest('dialog').close()">返回</button
+      ><button id="solve" class="primary">开始求解</button>
+    </div>
+  </dialog>
+  <dialog id="report">
+    <h2>分析报告</h2>
+    <p id="details"></p>
+    <b id="value"></b>
+    <div class="row"><button onclick="this.closest('dialog').close()">关闭报告</button></div>
+  </dialog>
+  <script>
+    const $ = (id) => document.getElementById(id)
+    const selected = (group) => $(group).querySelector('[aria-pressed=true]')
+    const loads = []
+    function refresh() {
+      document.body.classList.remove('solved')
+      $('label').textContent = '网格预览'
+      $('view').disabled = true
+      $('run').disabled = $('reset').disabled = !loads.length
+      $('add').disabled = loads.length >= 20
+      $('force').textContent = Math.max(0, ...loads) + ' N'
+      $('status').textContent = loads.length ? loads.length + ' 组工况待求解' : '等待添加工况'
+      for (const attr of ['width', 'height']) $('grid').setAttribute(attr, selected('size').dataset.value)
+    }
+    for (const button of document.querySelectorAll('section button'))
+      button.onclick = () => {
+        selected(button.parentElement.id).setAttribute('aria-pressed', 'false')
+        button.setAttribute('aria-pressed', 'true')
+        refresh()
+      }
+    $('add').onclick = () => {
+      $('load').value = ''
+      $('edit').showModal()
+    }
+    $('edit').querySelector('form').onsubmit = (event) => {
+      event.preventDefault()
+      loads.push($('load').valueAsNumber)
+      const row = document.createElement('li')
+      row.textContent = 'LC-' + String(loads.length).padStart(2, '0')
+      const n = document.createElement('b')
+      n.textContent = loads.at(-1) + ' N'
+      row.append(n)
+      $('cases').append(row)
+      $('cases').scrollTop = $('cases').scrollHeight
+      $('edit').close()
+      refresh()
+    }
+    $('reset').onclick = () => {
+      loads.length = 0
+      $('cases').replaceChildren()
+      refresh()
+    }
+    $('run').onclick = () => {
+      $('summary').textContent = [
+        selected('material').textContent,
+        selected('size').textContent,
+        loads.length + ' 组工况',
+      ].join(' · ')
+      $('confirm').showModal()
+    }
+    $('solve').onclick = () => {
+      $('confirm').close()
+      $('status').textContent = '正在求解…'
+      document.querySelector('main').inert = true
+      $('run').disabled = $('view').disabled = true
+      setTimeout(() => {
+        $('details').textContent = $('summary').textContent
+        $('value').textContent =
+          '模拟位移峰值 ' +
+          ((Math.max(...loads) / Number(selected('material').dataset.value)) * 0.1).toFixed(3) +
+          ' mm'
+        $('label').textContent = '应力分布示意'
+        document.body.classList.add('solved')
+        $('status').textContent = '求解完成'
+        document.querySelector('main').inert = false
+        $('run').disabled = $('view').disabled = false
+      }, 650)
+    }
+    $('view').onclick = () => $('report').showModal()
+  </script>
+</html>

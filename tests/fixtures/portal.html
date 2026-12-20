@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>新建标签页</title>
+  <link rel="stylesheet" href="lab.css" />
+  <style>
+    #content {
+      max-width: 940px;
+      margin: 46px auto;
+    }
+    #menu {
+      position: absolute;
+      top: 113px;
+      left: 22px;
+      box-shadow: 0 18px 65px #19375125;
+      padding: 10px;
+      min-width: 210px;
+    }
+    #menu button {
+      display: block;
+      width: 100%;
+      text-align: left;
+      border: 0;
+    }
+    #content section {
+      margin-top: 16px;
+    }
+    #content button {
+      margin-right: 10px;
+    }
+  </style>
+  <header>Edge · 收藏夹 <small>离线模拟 · 无账号和网络连接</small></header>
+  <nav><button id="favorites">收藏夹</button><button id="school">学校 ▾</button></nav>
+  <section id="menu" hidden></section>
+  <div id="content">
+    <h1>新建标签页</h1>
+    <p>快速访问</p>
+    <section>最近访问的网站将显示在这里。</section>
+  </div>
+  <script>
+    const menu = document.querySelector('#menu'),
+      content = document.querySelector('#content')
+    const pages = {
+      platform: ['高性能平台', '校内用户可以通过学校统一身份认证访问计算资源。', '登录', 'sso'],
+      sso: ['学校统一登录', '校园身份已验证 · 无需输入账号或密码', '登录', 'dashboard'],
+      dashboard: ['高性能平台 · 工作台', '可用计算资源  32 核 / 128 GB', '应用服务', 'services'],
+      services: ['应用服务', '计算与开发工具', '开发中心', 'development'],
+      development: ['开发中心', '开发环境列表 · 暂无正在运行的实例'],
+    }
+    const extended = location.search.includes('extended')
+    if (extended)
+      Object.assign(pages, {
+        dashboard: ['高性能平台 · 工作台', '当前集群：华北　/　工作空间：默认', '切换集群', 'clusters'],
+        clusters: ['可用计算集群', '请选择目标集群', '华东集群', 'east'],
+        east: ['华东集群', '工作空间：默认', '切换工作空间', 'spaces'],
+        spaces: ['华东集群 · 工作空间', '已加入的空间', '科研空间', 'research'],
+        research: ['华东集群 · 科研空间', '可用计算资源  32 核 / 128 GB', '应用服务', 'services'],
+        development: ['开发中心', '华东集群 · 科研空间', '交互开发', 'interactive'],
+        interactive: ['交互开发', '全部实例 · 3 个', '运行中', 'running'],
+        running: ['交互开发 · 运行中', '当前筛选：运行中 · 2 个', '网格分析', 'instance'],
+        instance: ['网格分析 · 实例详情', '华东集群 · 科研空间 · 运行中 · 8 核 / 32 GB'],
+      })
+    function show(key) {
+      const [title, description, label, next] = pages[key]
+      document.title = title
+      menu.hidden = true
+      content.innerHTML = '<h1>' + title + '</h1><section><p>' + description + '</p></section>'
+      const box = content.querySelector('section')
+      const add = (text, action) => {
+        const b = document.createElement('button')
+        b.textContent = text
+        b.onclick = action
+        box.append(b)
+        return b
+      }
+      if (key === 'clusters') add('华北集群', () => show('dashboard'))
+      if (key === 'spaces') add('默认空间', () => show('east'))
+      if (key === 'interactive') add('已停止', () => show('development'))
+      if (key === 'running') add('热力计算', () => show('interactive'))
+      if (key === 'instance') box.id = 'instance'
+      if (key === 'services') add('作业中心', () => show('dashboard'))
+      if (next)
+        add(label, () => {
+          if (key !== 'sso') return show(next)
+          box.textContent = '正在跳转到工作台，请稍候…'
+          setTimeout(() => show(next), 1400)
+        }).className = 'primary'
+      if (key === 'dashboard') add('资源概览', () => show('dashboard'))
+      if (key === 'development') box.id = 'environments'
+    }
+    function openMenu(school) {
+      menu.hidden = false
+      menu.innerHTML = ''
+      for (const item of school ? ['图书馆', '高性能平台', '课程中心'] : ['学校', '工作', '资讯']) {
+        const b = document.createElement('button')
+        b.textContent = item
+        b.onclick = () => {
+          if (item === '学校') openMenu(true)
+          else if (item === '高性能平台') show('platform')
+          else menu.hidden = true
+        }
+        menu.append(b)
+      }
+    }
+    document.querySelector('#favorites').onclick = () => openMenu(false)
+    document.querySelector('#school').onclick = () => openMenu(true)
+  </script>
+</html>

@@ -26,7 +26,7 @@ pub fn valid_name(name: &str) -> bool {
 pub fn parse(view: &Value) -> Vec<Button> {
     static ROW: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"^\s*- (?:\[(\d+)\] )?(?:AXButton|AXMenuButton|AXPopUpButton|AXMenuItem) ((?:[A-Za-z0-9_=]+ )*)("(?:[^"\\]|\\.)*")(.*)$"#,
+            r#"^\s*- (?:\[(\d+)\] )?(?:AXButton|AXMenuButton|AXPopUpButton|AXMenuItem|AXLink|AXRadioButton|AXCheckBox) ((?:[A-Za-z0-9_=]+ )*)("(?:[^"\\]|\\.)*")(.*)$"#,
         )
         .unwrap()
     });

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>CAD · 零件设计</title>
+  <link rel="stylesheet" href="lab.css" />
+  <style>
+    article {
+      background:
+        radial-gradient(#ccd9dd 0.9px, transparent 1px) 0 0/18px 18px,
+        #edf3f5;
+    }
+    form {
+      display: grid;
+      gap: 12px;
+    }
+    #tree {
+      font: 14px monospace;
+      white-space: pre-line;
+      line-height: 2;
+      color: #286482;
+    }
+  </style>
+  <header>CAD　 /　 零件设计 <small>离线模拟 · mm</small></header>
+  <main>
+    <aside>
+      <h2>矩形板</h2>
+      <form id="plate">
+        <label>长 (mm)<input type="number" required min="10" max="200" id="length" /></label>
+        <label>宽 (mm)<input type="number" required min="10" max="160" id="width" /></label>
+        <label>厚度 (mm)<input type="number" required min="1" max="50" id="depth" /></label>
+        <button class="primary">拉伸成型</button>
+      </form>
+      <button id="add" disabled>居中通孔</button>
+      <button id="step" disabled>导出 STEP</button>
+      <button id="stl" disabled>导出 STL</button>
+    </aside>
+    <article>
+      <h2>等轴测视图</h2>
+      <div id="tree">原点　 /　 XY 平面</div>
+      <svg viewBox="-300 -212 600 424" aria-label="零件预览">
+        <g stroke="#8fa9b7" stroke-dasharray="5 6">
+          <path d="M-280 140L280 -140M-280 -140L280 140M0 -200V200" />
+        </g>
+        <g id="solid"></g>
+      </svg>
+      <output id="result"></output>
+    </article>
+  </main>
+  <dialog id="modal">
+    <form id="drill">
+      <h2>居中通孔</h2>
+      <label>直径 (mm)<input type="number" id="diameter" min="1" required autofocus /></label>
+      <button class="primary">切除贯穿</button
+      ><button type="button" onclick="this.closest('dialog').close()">取消</button>
+    </form>
+  </dialog>
+  <script>
+    const $ = (id) => document.getElementById(id)
+    let l, w, t, d
+    function ready(on) {
+      for (const id of ['add', 'step', 'stl']) $(id).disabled = !on
+      $('result').textContent = ''
+    }
+    function draw() {
+      const k = Math.min(490 / (l + w), 330 / ((l + w) / 2 + t))
+      const x = -l / 2,
+        y = -w / 2
+      $('solid').innerHTML =
+        `<g transform="scale(${k}) translate(0 ${-t / 2})" stroke="#234960" stroke-width="0.7">
+ <path fill="#56849b" d="M${y - x} ${-x / 2 - y / 2}l${w} ${-w / 2}v${t}l${-w} ${w / 2}z"/>
+ <path fill="#35627d" d="M${y - x} ${-x / 2 - y / 2}l${-l} ${-l / 2}v${t}l${l} ${l / 2}z"/>
+ <g transform="matrix(1 .5 -1 .5 0 0)"><rect x="${x}" y="${y}" width="${l}" height="${w}" fill="#b5d2e1"/>
+ <circle r="${d / 2}" fill="#244b62"/></g></g>`
+      $('tree').textContent =
+        '拉伸 01　 ' + [l, w, t].join(' × ') + ' mm' + (d ? '　 /　 通孔 Ø' + d + ' mm' : '')
+      ready(true)
+    }
+    $('plate').oninput = () => ready(false)
+    $('plate').onsubmit = (e) => {
+      e.preventDefault()
+      ;[l, w, t] = ['length', 'width', 'depth'].map((id) => $(id).valueAsNumber)
+      d = 0
+      $('diameter').max = Math.min(l, w) - 1
+      draw()
+    }
+    $('add').onclick = () => {
+      $('diameter').value = ''
+      $('modal').showModal()
+    }
+    $('drill').onsubmit = (e) => {
+      e.preventDefault()
+      d = $('diameter').valueAsNumber
+      $('modal').close()
+      draw()
+    }
+    for (const fmt of ['step', 'stl'])
+      $(fmt).onclick = () => {
+        $('result').textContent =
+          '模拟导出成功　' +
+          [l, w, t].join(' × ') +
+          ' mm' +
+          (d ? ' · 通孔 Ø' + d + ' mm' : '') +
+          ' · ' +
+          fmt.toUpperCase()
+      }
+  </script>
+</html>

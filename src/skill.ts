@@ -16,6 +16,7 @@ export interface SemanticStep {
   step: Step
   target?: SemanticTarget
   expected?: string
+  verifyButton?: string
   confidence?: 'high' | 'medium' | 'low'
   status?: 'kept' | 'merged' | 'folded' | 'suspect'
   reason?: string
@@ -33,6 +34,9 @@ export interface RawRecordedEvent {
   bundle?: string
   name?: string
   ms?: number
+  count?: number
+  window?: number
+  button?: ButtonCandidate
 }
 
 export interface ButtonCandidate {
@@ -149,7 +153,9 @@ export function ensureSemanticSteps(
  * Extract active executable steps from semantic steps (excluding disabled or folded steps).
  */
 export function activeStepsFromSemantic(items: SemanticStep[]): Step[] {
-  return items.filter((s) => !s.disabled && s.status !== 'folded').map((s) => s.step)
+  return items
+    .filter((s) => !s.disabled && s.status !== 'folded' && s.target?.role !== 'drag')
+    .map((s) => s.step)
 }
 
 /**
@@ -158,9 +164,6 @@ export function activeStepsFromSemantic(items: SemanticStep[]): Step[] {
 export function skillApplications(skill: Skill, steps?: Step[]): string[] {
   const set = new Set<string>()
   if (skill.bundle && skill.bundle !== '*') set.add(skill.bundle)
-  for (const app of skill.applications ?? []) {
-    if (app && app !== '*') set.add(app)
-  }
   const list = steps ?? skill.versions[skill.versions.length - 1] ?? []
   for (const s of list) {
     if (s.kind === 'switch' && s.app.trim()) set.add(s.app.trim())
@@ -168,20 +171,24 @@ export function skillApplications(skill: Skill, steps?: Step[]): string[] {
   return [...set]
 }
 
-function findMatchingButton(
-  x: number,
-  y: number,
-  buttons: ButtonCandidate[],
-): ButtonCandidate | undefined {
-  let best: { btn: ButtonCandidate; area: number } | undefined
-  for (const b of buttons) {
-    const [bx, by, bw, bh] = b.rect
-    if (x >= bx - 6 && x <= bx + bw + 6 && y >= by - 6 && y <= by + bh + 6) {
-      const area = Math.max(1, bw * bh)
-      if (!best || area < best.area) best = { btn: b, area }
-    }
+function findMatchingButton(x: number, y: number, buttons: ButtonCandidate[]): ButtonCandidate | undefined {
+  const hits = buttons.filter(
+    ({ rect: [left, top, width, height] }) =>
+      width > 0 &&
+      height > 0 &&
+      x >= Math.floor(left) &&
+      x < left + width &&
+      y >= Math.floor(top) &&
+      y < top + height,
+  )
+  if (hits.length !== 1 || buttons.filter((b) => b.name === hits[0].name).length !== 1) return
+  const name = hits[0].name.trim()
+  if (!name || name.length > 80 || SECRET_TEXT_RE.test(name)) return
+  try {
+    return { ...hits[0], name: checkText(name, 80) }
+  } catch {
+    return
   }
-  return best?.btn
 }
 
 /**
@@ -213,7 +220,7 @@ export function cleanRecording(
     }
 
     if (ev.kind === 'switch') {
-      const app = (ev.app || ev.bundle || '').trim()
+      const app = (ev.bundle || ev.app || '').trim()
       if (!app) {
         i++
         continue
@@ -281,31 +288,31 @@ export function cleanRecording(
       const x = Math.max(0, Math.min(999, Math.round(ev.x ?? 0)))
       const y = Math.max(0, Math.min(999, Math.round(ev.y ?? 0)))
       const indices = [i]
+      const evidence = ev.button ? [ev.button] : buttons
       // Look ahead for paired mouse-up to detect drag
       const next = rawEvents[i + 1]
-      if (next?.kind === 'up' && typeof next.x === 'number' && typeof next.y === 'number') {
-        indices.push(i + 1)
-        const dist = Math.hypot(next.x - x, next.y - y)
-        if (dist >= 25) {
-          // Never collapse a drag into a normal click: keep it flagged as suspect so user can review/adjust
-          const step: Step = { kind: 'click', x, y }
-          suspectCount++
-          steps.push({
-            id: makeId(),
-            intent: `拖动操作（起点附近，建议复核或改用按键）`,
-            step,
-            target: { role: 'drag', fallbackPoint: [x, y] },
-            confidence: 'low',
-            status: 'suspect',
-            reason: '检测到鼠标拖动，回放时默认仅支持点击，建议核对或手动补充步骤',
-            rawIndices: indices,
-          })
-          i += 2
-          continue
-        }
-        i += 2
-      } else {
-        i += 1
+      const paired = next?.kind === 'up' && typeof next.x === 'number' && typeof next.y === 'number'
+      if (paired) indices.push(i + 1)
+      i += indices.length
+      const drag =
+        paired &&
+        (Math.hypot(next.x! - x, next.y! - y) >= 8 ||
+          (ev.window !== undefined && next.window !== undefined && ev.window !== next.window))
+      // Legacy recordings contain complete clicks. Native pointer-down events require a matching release.
+      if (drag || (!paired && ev.window !== undefined)) {
+        suspectCount++
+        steps.push({
+          id: makeId(),
+          intent: drag ? '拖动（不可自动回放）' : '未完成的按压',
+          step: { kind: 'click', x, y },
+          target: { role: 'drag', fallbackPoint: [x, y] },
+          confidence: 'low',
+          status: 'suspect',
+          disabled: true,
+          reason: '无法确认点击，请检查步骤',
+          rawIndices: indices,
+        })
+        continue
       }
 
       // Check for rapid double-click (two clicks within 450ms and 18 thousandths)
@@ -316,7 +323,10 @@ export function cleanRecording(
         prev &&
         prev.step.kind === 'click' &&
         prev.status !== 'folded' &&
+        !prev.disabled &&
         prevRaw?.kind === 'click' &&
+        prevRaw.window === ev.window &&
+        prevRaw.bundle === ev.bundle &&
         typeof ev.ms === 'number' &&
         typeof prevRaw.ms === 'number' &&
         ev.ms - prevRaw.ms >= 0 &&
@@ -324,8 +334,8 @@ export function cleanRecording(
         Math.hypot(prev.step.x - x, prev.step.y - y) <= 18
       ) {
         // Could be a double click or accidental double tap — keep as folded/recoverable or note it
-        const isRapidAccidental = ev.ms - prevRaw.ms < 120
-        const btn = findMatchingButton(x, y, buttons)
+        const isRapidAccidental = ev.count !== 2 && ev.ms - prevRaw.ms < 120
+        const btn = findMatchingButton(x, y, evidence)
         const step: Step = { kind: 'click', x, y }
         const target: SemanticTarget | undefined = btn
           ? { role: 'button', name: btn.name, bounds: btn.rect, fallbackPoint: [x, y] }
@@ -359,7 +369,7 @@ export function cleanRecording(
         continue
       }
 
-      const btn = findMatchingButton(x, y, buttons)
+      const btn = findMatchingButton(x, y, evidence)
       const step: Step = { kind: 'click', x, y }
       const target: SemanticTarget = btn
         ? { role: 'button', name: btn.name, bounds: btn.rect, fallbackPoint: [x, y] }
@@ -459,6 +469,17 @@ export function fuseDemoIntoSkill(
   let added = 0
   let changed = 0
 
+  const oldApps = skillApplications(existing, prevSteps).sort()
+  const newApps = skillApplications(existing, newSteps).sort()
+  if (JSON.stringify(oldApps) !== JSON.stringify(newApps))
+    throw Error('示范涉及的应用与原技能不同，请另存为新技能')
+  const aligned =
+    prevSteps.length === newSteps.length &&
+    prevSteps.every((step, index) => {
+      const next = newSteps[index]
+      if (step.kind !== next.kind) return false
+      return step.kind === 'type' || JSON.stringify(step) === JSON.stringify(next)
+    })
   const maxLen = Math.max(prevSteps.length, newSteps.length)
   for (let i = 0; i < maxLen; i++) {
     const a = prevSteps[i]
@@ -474,7 +495,14 @@ export function fuseDemoIntoSkill(
       continue
     }
     if (a && b) {
-      if (a.kind === 'type' && b.kind === 'type' && a.text !== b.text) {
+      if (
+        aligned &&
+        a.kind === 'type' &&
+        b.kind === 'type' &&
+        a.text !== b.text &&
+        !SECRET_TEXT_RE.test(a.text) &&
+        !SECRET_TEXT_RE.test(b.text)
+      ) {
         if (/\{\{[^}]+\}\}/.test(a.text)) {
           fused.push(a)
         } else {
@@ -494,7 +522,9 @@ export function fuseDemoIntoSkill(
 
   const finalSteps = fused.length ? fused : newSteps
   const semanticSteps: SemanticStep[] = finalSteps.map((step, idx) => {
-    const match = newSemantic?.[idx]
+    const match =
+      newSemantic?.[idx] ??
+      (JSON.stringify(prevSteps[idx]) === JSON.stringify(step) ? existing.semanticSteps?.[idx] : undefined)
     return {
       id: match?.id || `step-${idx + 1}`,
       intent:
@@ -504,12 +534,13 @@ export function fuseDemoIntoSkill(
       step,
       target: match?.target,
       expected: match?.expected,
+      verifyButton: match?.verifyButton,
       confidence: match?.confidence ?? (step.kind === 'button' || step.kind === 'switch' ? 'high' : 'medium'),
       status: 'kept',
     }
   })
 
-  const versions = [...existing.versions, finalSteps].slice(-12)
+  const versions = [...existing.versions, finalSteps].slice(-30)
   const apps = skillApplications({ ...existing, versions }, finalSteps)
   const updated: Skill = {
     ...existing,
@@ -562,7 +593,7 @@ export function sanitizeSemanticSteps(
     if (item.target && typeof item.target === 'object') {
       const t = item.target as Record<string, unknown>
       const cleanTarget: SemanticTarget = {}
-      if (typeof t.role === 'string' && t.role.length <= 40) cleanTarget.role = t.role
+      if (typeof t.role === 'string' && ['button', 'drag', 'link'].includes(t.role)) cleanTarget.role = t.role
       if (typeof t.name === 'string' && t.name.trim()) {
         try {
           cleanTarget.name = checkText(t.name, 80)
@@ -570,13 +601,18 @@ export function sanitizeSemanticSteps(
           // ignore
         }
       }
-      if (typeof t.app === 'string' && t.app.length <= 100) cleanTarget.app = t.app
-      if (typeof t.appName === 'string' && t.appName.length <= 80) cleanTarget.appName = t.appName
+      if (step.kind === 'switch') cleanTarget.app = step.app
+      if (
+        Array.isArray(t.bounds) &&
+        t.bounds.length === 4 &&
+        t.bounds.every((n) => Number.isFinite(n) && n >= 0 && n <= 1000)
+      )
+        cleanTarget.bounds = t.bounds as [number, number, number, number]
       if (
         Array.isArray(t.fallbackPoint) &&
         t.fallbackPoint.length === 2 &&
-        typeof t.fallbackPoint[0] === 'number' &&
-        typeof t.fallbackPoint[1] === 'number'
+        Number.isFinite(t.fallbackPoint[0]) &&
+        Number.isFinite(t.fallbackPoint[1])
       ) {
         cleanTarget.fallbackPoint = [
           Math.max(0, Math.min(999, Math.round(t.fallbackPoint[0]))),
@@ -590,11 +626,14 @@ export function sanitizeSemanticSteps(
         ? item.confidence
         : undefined
     return {
-      id: typeof item.id === 'string' && item.id.length <= 64 ? item.id : `step-${i + 1}`,
+      id: `step-${i + 1}`,
       intent,
       step,
       ...(target ? { target } : {}),
       ...(expected ? { expected } : {}),
+      ...(typeof item.verifyButton === 'string' && item.verifyButton.trim()
+        ? { verifyButton: checkText(item.verifyButton, 80) }
+        : {}),
       ...(confidence ? { confidence } : {}),
       status: 'kept',
       ...(item.manualDescription === true ? { manualDescription: true } : {}),

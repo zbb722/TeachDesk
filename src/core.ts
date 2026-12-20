@@ -1,3 +1,4 @@
+import { sanitizeSemanticSteps } from './skill.ts'
 export type Target = {
   pid: number
   id: number
@@ -9,6 +10,7 @@ export type Target = {
 }
 export type Frame = {
   observationId?: string
+  viewStamp?: string
   unbound?: boolean
   data?: string
   mimeType: string
@@ -43,8 +45,10 @@ export type Turn = {
   id: string
   at: number
   task: string
+  revisions?: string[]
   app?: string
   steps: Step[]
+  actionCount?: number
   status: 'done' | 'blocked' | 'stopped' | 'error'
   summary: string
 }
@@ -70,7 +74,9 @@ export type Project = {
 export type Workspace = { current: string; projects: Project[] }
 export const keys = ['tab', 'return', 'escape', 'space', 'up', 'down', 'left', 'right']
 export const MAX_BATCH_ACTIONS = 5
-export const MAX_TASK_ACTIONS = 12
+export const MAX_TASK_ACTIONS = 32
+export const MAX_TASK_WAITS = 4
+export const MAX_SKILL_STEPS = 100
 export const uid = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
 export function project(name: string): Project {
@@ -97,7 +103,8 @@ export function checkText(value: unknown, max = 100) {
 }
 const token = /\{\{([\w\u4e00-\u9fff]+)\}\}/g
 export function validate(steps: unknown, template = false): Step[] {
-  if (!Array.isArray(steps) || !steps.length || steps.length > 20) throw Error('请提供 1–20 个步骤')
+  if (!Array.isArray(steps) || !steps.length || steps.length > MAX_SKILL_STEPS)
+    throw Error('技能步数须为 1–' + MAX_SKILL_STEPS)
   return steps.map((s) => {
     if (s && typeof s === 'object' && !Array.isArray(s)) {
       const only = (...fields: string[]) => Object.keys(s).every((k) => k === 'kind' || fields.includes(k))
@@ -236,6 +243,8 @@ export function localTask(text: string): Step {
 }
 export type Decision =
   | { action: Step; actions: Step[]; reason: string; checkpoint?: string }
+  | { wait: string }
+  | { verified: string }
   | { done: string }
   | { blocked: string }
 export function decision(input: unknown): Decision {
@@ -243,6 +252,8 @@ export function decision(input: unknown): Decision {
   const v = input as Record<string, unknown>
   const keysList = Object.keys(v)
   if (keysList.length === 1) {
+    if (v.verified) return { verified: checkText(v.verified, 200) }
+    if (v.wait) return { wait: checkText(v.wait, 200) }
     if (v.done) return { done: checkText(v.done, 500) }
     if (v.blocked) return { blocked: checkText(v.blocked, 500) }
   }
@@ -285,6 +296,43 @@ export function parseModelJson(raw: string): unknown {
     throw Error('模型未返回完整的 JSON，已停止执行')
   }
 }
+// Never split a form submission at the budget boundary. The final observation
+// may confirm success but cannot authorize any further input.
+export function planLimit(plan: Decision, completed: number, waits: number) {
+  if (!('actions' in plan || 'wait' in plan)) return
+  const left = MAX_TASK_ACTIONS - completed
+  if (left <= 0) return '已执行 ' + completed + ' 步，仍未确认完成。请核对当前窗口后继续。'
+  if ('actions' in plan && plan.actions.length > left) return '剩余步数不足以执行整组操作，已在操作前停止。'
+  if ('wait' in plan && waits >= MAX_TASK_WAITS) return '多次等待后仍未就绪，请检查窗口。'
+}
+export type PlanNote = { step: number; intent: string; view?: string }
+// Identical coordinates on different pages are common in multi-stage sign-in.
+// Only guard a third identical pointer action on a byte-for-byte stable view.
+export function repeatingClick(
+  notes: PlanNote[],
+  history: Step[],
+  action: Step,
+  view?: string,
+  actionCount = history.length,
+) {
+  if (!view || (action.kind !== 'click' && action.kind !== 'button') || notes.length < 2) return false
+  return notes.slice(-2).every((note, i) => {
+    const index = history.length - 2 + i
+    const prev = history[index]
+    return (
+      note.step === actionCount - 1 + i &&
+      note.view === view &&
+      prev &&
+      (action.kind === 'button'
+        ? prev.kind === 'button' && prev.name === action.name
+        : prev.kind === 'click' && prev.x === action.x && prev.y === action.y)
+    )
+  })
+}
+export function noteDispatch(notes: PlanNote[], step: number, intent: string, view?: string) {
+  notes.push({ step, intent: intent.slice(0, 140), ...(view ? { view } : {}) })
+  if (notes.length > 6) notes.shift()
+}
 export function context(
   p: Project,
   task: string,
@@ -294,10 +342,15 @@ export function context(
   opts?: {
     globalMode?: boolean
     windows?: Target[]
+    recentAttempts?: PlanNote[]
+    waits?: number
+    actionCount?: number
     priorTurns?: { task: string; summary: string }[]
     checkpoint?: string
     reasoningEffort?: ReasoningEffort
     revisions?: string[]
+    taskProgress?: Record<string, unknown>
+    verifyOnly?: boolean
   },
 ) {
   const revisionText = (opts?.revisions ?? []).join(' ')
@@ -311,7 +364,8 @@ export function context(
     .map((s) => s.line.slice(0, 400))
   if (
     skill &&
-    (!skill.approved || (!opts?.globalMode && skill.bundle !== '*' && (!target || skill.bundle !== target.bundle)))
+    (!skill.approved ||
+      (!opts?.globalMode && skill.bundle !== '*' && (!target || skill.bundle !== target.bundle)))
   )
     throw Error('技能未审核或与目标应用不符')
   const seenWins = new Set<string>()
@@ -329,15 +383,26 @@ export function context(
       width: w.width,
       height: w.height,
     }))
-  const revisions = (opts?.revisions ?? []).map((r) => r.trim()).filter(Boolean).slice(-6)
+  const revisions = (opts?.revisions ?? [])
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .slice(-6)
+  const usedActions = Math.max(completed.length, opts?.actionCount ?? 0)
   return {
     task,
     application: target ? target.name : '未绑定窗口（全局自动模式）',
     prompt: p.prompt,
     knowledge,
     completed: completed.slice(-MAX_TASK_ACTIONS),
+    ...(opts?.recentAttempts?.length
+      ? { recentAttempts: opts.recentAttempts.slice(-6).map(({ step, intent }) => ({ step, intent })) }
+      : {}),
+    actionsRemaining: Math.max(0, MAX_TASK_ACTIONS - usedActions),
+    waitsRemaining: Math.max(0, MAX_TASK_WAITS - (opts?.waits ?? 0)),
     ...(revisions.length ? { revisions } : {}),
     ...(opts?.checkpoint ? { checkpoint: opts.checkpoint } : {}),
+    ...(opts?.taskProgress ? { taskProgress: opts.taskProgress } : {}),
+    ...(opts?.verifyOnly ? { verifyOnly: true } : {}),
     ...(opts?.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
     ...(opts?.priorTurns?.length ? { conversationHistory: opts.priorTurns.slice(-3) } : {}),
     ...(opts?.globalMode
@@ -353,7 +418,7 @@ export function context(
           note: skill.note,
           steps: skill.versions.at(-1),
           ...(skill.semanticSteps?.length
-            ? { intents: skill.semanticSteps.map((s) => s.intent).slice(0, 20) }
+            ? { intents: skill.semanticSteps.map((s) => s.intent).slice(0, MAX_SKILL_STEPS) }
             : {}),
         }
       : undefined,
@@ -376,14 +441,17 @@ export function pack(p: Project, withContext: boolean) {
         ...(applications?.length ? { applications } : {}),
         ...(semanticSteps?.length
           ? {
-              semanticSteps: semanticSteps.map(({ id, intent, target, expected, confidence, manualDescription }) => ({
-                id,
-                intent,
-                ...(target ? { target } : {}),
-                ...(expected ? { expected } : {}),
-                ...(confidence ? { confidence } : {}),
-                ...(manualDescription ? { manualDescription } : {}),
-              })),
+              semanticSteps: semanticSteps.map(
+                ({ id, intent, target, expected, verifyButton, confidence, manualDescription }) => ({
+                  id,
+                  intent,
+                  ...(target ? { target } : {}),
+                  ...(expected ? { expected } : {}),
+                  ...(verifyButton ? { verifyButton } : {}),
+                  ...(confidence ? { confidence } : {}),
+                  ...(manualDescription ? { manualDescription } : {}),
+                }),
+              ),
             }
           : {}),
       })),
@@ -402,46 +470,12 @@ export function unpack(raw: any): Project {
     const latest = versions[versions.length - 1]
     const apps = Array.isArray(s.applications)
       ? s.applications
-          .filter((a: unknown): a is string => typeof a === 'string' && a.trim().length > 0 && a.length <= 120)
+          .filter(
+            (a: unknown): a is string => typeof a === 'string' && a.trim().length > 0 && a.length <= 120,
+          )
           .slice(0, 12)
       : undefined
-    const semanticSteps =
-      Array.isArray(s.semanticSteps) && s.semanticSteps.length === latest.length
-        ? latest.map((step: Step, idx: number) => {
-            const item = s.semanticSteps[idx]
-            const intent =
-              item && typeof item.intent === 'string' && item.intent.trim()
-                ? (() => {
-                    try {
-                      return checkText(item.intent, 120)
-                    } catch {
-                      return describe(step)
-                    }
-                  })()
-                : describe(step)
-            const expected =
-              item && typeof item.expected === 'string' && item.expected.trim()
-                ? (() => {
-                    try {
-                      return checkText(item.expected, 120)
-                    } catch {
-                      return undefined
-                    }
-                  })()
-                : undefined
-            return {
-              id: item && typeof item.id === 'string' && item.id.length <= 64 ? item.id : `step-${idx + 1}`,
-              intent,
-              step,
-              ...(expected ? { expected } : {}),
-              ...(item?.confidence === 'high' || item?.confidence === 'medium' || item?.confidence === 'low'
-                ? { confidence: item.confidence }
-                : {}),
-              ...(item?.manualDescription === true ? { manualDescription: true } : {}),
-              status: 'kept' as const,
-            }
-          })
-        : undefined
+    const semanticSteps = sanitizeSemanticSteps(s.semanticSteps, latest)
     return {
       id: uid(),
       name: checkText(s.name),

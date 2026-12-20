@@ -126,7 +126,7 @@ test('cleanRecording merges scrolls, flags drags as suspect, folds bounces & acc
   const active = activeStepsFromSemantic(cleaned.steps)
   assert.deepEqual(
     active.map((s) => s.kind),
-    ['switch', 'scroll', 'click', 'click', 'click'],
+    ['switch', 'scroll', 'click', 'click'],
   )
   assert.equal(active[0].app, 'com.apple.Preview')
   assert.equal(active[1].delta, -7)
@@ -232,4 +232,46 @@ test('structured error classification, outcome labels, and real-time revision me
   assert.match(merged, /整理桌面文件/)
   assert.match(merged, /跳过 PDF/)
   assert.match(merged, /按年份归类/)
+})
+
+test('100 native click pairs survive cleanup, export, import and app preparation', () => {
+  const events = Array.from({ length: 100 }, (_, i) => [
+    { kind: 'click', window: 2, x: i * 8, y: 110, ms: i * 500 },
+    { kind: 'up', window: 2, x: i * 8, y: 110, ms: i * 500 + 70 },
+  ]).flat()
+  const steps = activeStepsFromSemantic(cleanRecording(events).steps)
+  assert.equal(steps.length, 100)
+  const p = project('载荷分析')
+  p.skills = [sampleSkill({ versions: [steps], semanticSteps: undefined })]
+  const skill = unpack(pack(p)).skills[0]
+  assert.equal(skill.approved, false)
+  assert.deepEqual(skill.versions[0], steps)
+  const launch = resolveSkillLaunchPlan({ ...skill, approved: true }, steps, { scope: 'global' })
+  assert.equal(launch.steps.length, 101)
+  assert.equal(launch.steps[0].kind, 'switch')
+})
+
+test('an unfinished native pointer gesture, drag or release in another window never becomes a click', () => {
+  const down = { kind: 'click', window: 1, x: 40, y: 20 }
+  for (const tail of [[], [{ ...down, kind: 'up', window: 2 }], [{ ...down, kind: 'up', x: 140 }]]) {
+    const cleaned = cleanRecording([down, ...tail])
+    assert.deepEqual(activeStepsFromSemantic(cleaned.steps), [])
+    assert.equal(cleaned.suspectCount, 1)
+  }
+  const click = { ...down, button: { name: '运行分析', rect: [35, 10, 80, 22] } }
+  assert.equal(cleanRecording([click, { ...down, kind: 'up' }]).steps[0].target.name, '运行分析')
+})
+
+test('the offline engineering project imports as a reviewable, named-control workflow', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { parse } = await import('yaml')
+  const yaml = await readFile(new URL('./fixtures/engineering.yaml', import.meta.url), 'utf8')
+  const [skill] = unpack(parse(yaml, { maxAliasCount: 0 })).skills
+  assert.equal(skill.approved, false)
+  assert.equal(skill.versions[0].length, 29)
+  assert.equal(skill.semanticSteps.at(-1).verifyButton, '关闭报告')
+  assert.deepEqual(
+    skill.versions[0].filter((s) => s.kind === 'type').map((s) => Number(s.text)),
+    [100, 200, 300, 400, 500, 600, 700, 800],
+  )
 })

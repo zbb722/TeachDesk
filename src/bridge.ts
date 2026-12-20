@@ -1,4 +1,3 @@
-import { getCurrentWindow } from '@tauri-apps/api/window'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { parse, stringify } from 'yaml'
@@ -14,11 +13,11 @@ import {
   type Target,
   type Frame,
 } from './core.ts'
+import { RESUME_TTL_MS, type TaskResumeBody, type TaskResumeRecord, type TaskResumeStatus } from './task.ts'
 
 export const native = isTauri()
 export const windowsHost = navigator.userAgent.includes('Windows NT')
 export const appLabel = (bundle: string) => bundle.replace(/#[a-f0-9]{64}$/, '')
-export const isQuick = native && getCurrentWindow().label === 'quick'
 export const showQuick = () => invoke('show_quick')
 const key = 'teachdesk.v2'
 export async function load() {
@@ -121,14 +120,33 @@ export const stop = () => {
 export const revealHelper = () => invoke<void>('reveal_helper')
 export const setKey = (value: string) => invoke<boolean>('set_key', { value })
 export const windows = () => (native ? invoke<Target[]>('windows') : Promise.resolve([]))
+// A late disconnect must never tear down the next project's newly opened session.
+let closing = Promise.resolve()
 export async function desktop<T>(
   op: string,
   project: string,
   target?: Target,
-  options: { action?: Step; includeImage?: boolean; highlight?: boolean; ticket?: number } = {},
+  options: {
+    action?: Step
+    includeImage?: boolean
+    highlight?: boolean
+    ticket?: number
+    runId?: string
+    actionId?: string
+    actionOrdinal?: number
+    taskRevision?: number
+    verifyOnly?: boolean
+  } = {},
 ) {
+  if (op === 'disconnect') {
+    closing = closing.catch(() => {}).then(() => invoke<void>('desktop', { op, project, target: null }))
+    await closing
+    return undefined as T
+  }
   if (op === 'connect' || op === 'connect_global' || op === 'buttons') {
-    await flushSave()
+    const previous = closing
+    await Promise.all([previous, flushSave()])
+    if (previous !== closing) throw Error('已停止')
   }
   return invoke<T>('desktop', {
     op,
@@ -146,7 +164,7 @@ export async function activate(project: string, target: Target) {
 }
 export async function record(project: string, target: Target | undefined, op: string) {
   if (op === 'start') await flushSave()
-  return invoke<Step[]>('record', { project, target: target ?? null, op })
+  return invoke<import('./skill.ts').RawRecordedEvent[]>('record', { project, target: target ?? null, op })
 }
 export { parseModelJson }
 export async function plan(input: unknown, image: Frame, project: string, ticket?: number) {
@@ -166,11 +184,7 @@ export function on<T>(name: string, fn: (data: T) => void) {
     void p.then((unlisten) => unlisten())
   }
 }
-export const submitQuick = (text: string) => invoke('quick_task', { text })
-export const setCompactMode = (
-  compact: boolean,
-  opts?: { height?: number; focus?: boolean },
-) =>
+export const setCompactMode = (compact: boolean, opts?: { height?: number; focus?: boolean }) =>
   native
     ? invoke<void>('set_compact_mode', {
         compact,
@@ -183,4 +197,141 @@ export const liveControl = <T = void>(
   op: 'arm' | 'disarm' | 'press' | 'ready' | 'finish' | 'pause_for_input' | 'resume_from_input',
   ticket?: number,
   key?: string,
-) => invoke<T>('live_control', { op, ticket, key })
+  task?: { project: string; runId: string },
+) => invoke<T>('live_control', { op, ticket, key, ...task })
+
+const resumeKey = (projectId: string) => `teachdesk.resume.${projectId}`
+
+export async function taskLoad(project: string): Promise<TaskResumeRecord | null> {
+  if (native) {
+    await flushSave()
+    return invoke<TaskResumeRecord | null>('task_load', { project })
+  }
+  const raw = localStorage.getItem(resumeKey(project))
+  if (!raw) return null
+  try {
+    const rec = JSON.parse(raw) as TaskResumeRecord
+    if (Date.now() - rec.updatedAt > RESUME_TTL_MS) {
+      localStorage.removeItem(resumeKey(project))
+      return null
+    }
+    return rec
+  } catch {
+    localStorage.removeItem(resumeKey(project))
+    return null
+  }
+}
+
+export async function taskCreate(
+  project: string,
+  runId: string,
+  status: TaskResumeStatus,
+  body: TaskResumeBody,
+): Promise<TaskResumeRecord> {
+  if (native) {
+    await flushSave()
+    return invoke<TaskResumeRecord>('task_create', {
+      project,
+      runId,
+      status,
+      body: JSON.stringify(body),
+    })
+  }
+  const rec: TaskResumeRecord = {
+    projectId: project,
+    runId,
+    revision: 1,
+    status,
+    updatedAt: Date.now(),
+    body,
+  }
+  localStorage.setItem(resumeKey(project), JSON.stringify(rec))
+  return rec
+}
+
+export async function taskUpdate(
+  project: string,
+  runId: string,
+  revision: number,
+  status: TaskResumeStatus,
+  body: TaskResumeBody,
+): Promise<TaskResumeRecord> {
+  if (native) {
+    return invoke<TaskResumeRecord>('task_update', {
+      project,
+      runId,
+      revision,
+      status,
+      body: JSON.stringify(body),
+    })
+  }
+  const cur = await taskLoad(project)
+  if (!cur || cur.runId !== runId || cur.revision !== revision) {
+    throw Error('任务断点已过期或发生并发修改，请刷新后重试')
+  }
+  const next: TaskResumeRecord = {
+    projectId: project,
+    runId,
+    revision: revision + 1,
+    status,
+    updatedAt: Date.now(),
+    body,
+  }
+  localStorage.setItem(resumeKey(project), JSON.stringify(next))
+  return next
+}
+
+export async function taskClaim(project: string, runId: string, revision: number): Promise<TaskResumeRecord> {
+  if (native) {
+    await flushSave()
+    return invoke<TaskResumeRecord>('task_claim', { project, runId, revision })
+  }
+  const cur = await taskLoad(project)
+  if (!cur || cur.runId !== runId || cur.revision !== revision) {
+    throw Error('该任务已在恢复中或状态已变化')
+  }
+  const hasPending = cur.body.pending?.state === 'prepared' || cur.body.pending?.state === 'unknown'
+  const nextBody: TaskResumeBody = {
+    ...cur.body,
+    verifyOnly: cur.body.verifyOnly || hasPending,
+  }
+  const next: TaskResumeRecord = {
+    projectId: project,
+    runId,
+    revision: revision + 1,
+    status: nextBody.verifyOnly ? 'needs_verify' : 'running',
+    updatedAt: Date.now(),
+    body: nextBody,
+  }
+  localStorage.setItem(resumeKey(project), JSON.stringify(next))
+  return next
+}
+
+export function taskReview(
+  project: string,
+  runId: string,
+  revision: number,
+  ticket: number,
+  observationId: string,
+) {
+  return invoke<TaskResumeRecord>('task_review', { project, runId, revision, ticket, observationId })
+}
+
+export async function taskClear(
+  project: string,
+  opts?: { runId?: string; threadId?: string },
+): Promise<boolean> {
+  if (native) {
+    return invoke<boolean>('task_clear', {
+      project,
+      runId: opts?.runId ?? null,
+      threadId: opts?.threadId ?? null,
+    })
+  }
+  const cur = await taskLoad(project)
+  if (!cur) return false
+  if (opts?.runId && cur.runId !== opts.runId) return false
+  if (opts?.threadId && cur.body.threadId !== opts.threadId) return false
+  localStorage.removeItem(resumeKey(project))
+  return true
+}

@@ -4,6 +4,7 @@ mod desktop;
 mod live;
 mod perf;
 mod planner;
+mod task;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
@@ -15,7 +16,7 @@ use std::{
         Mutex,
     },
 };
-use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 type Res<T> = Result<T, String>;
@@ -25,6 +26,7 @@ struct SavedBounds {
     maximized: bool,
 }
 pub struct CachedObservation {
+    pub review_ticket: Option<u64>,
     pub id: String,
     pub project: String,
     pub epoch: u64,
@@ -89,11 +91,17 @@ fn set_compact_mode(
             let max_x = (area.position.x + area.size.width as i32 - phys_w).max(area.position.x);
             let max_y = (area.position.y + area.size.height as i32 - phys_h).max(area.position.y);
             let saved_hud = *state.hud_pos.lock().unwrap();
-            let (tx, ty) = if let Some((hx, hy)) = saved_hud {
-                (hx.clamp(area.position.x, max_x), hy.clamp(area.position.y, max_y))
+            let (tx, ty) = if let Some((hx, hy)) = saved_hud.filter(|_| entering) {
+                (
+                    hx.clamp(area.position.x, max_x),
+                    hy.clamp(area.position.y, max_y),
+                )
             } else if !entering {
                 if let Ok(cur) = window.outer_position() {
-                    (cur.x.clamp(area.position.x, max_x), cur.y.clamp(area.position.y, max_y))
+                    (
+                        cur.x.clamp(area.position.x, max_x),
+                        cur.y.clamp(area.position.y, max_y),
+                    )
                 } else {
                     (max_x - margin, max_y - margin)
                 }
@@ -146,12 +154,20 @@ fn save(window: WebviewWindow, state: State<Store>, doc: String) -> Res<()> {
     if doc.len() > 32 * 1024 * 1024 {
         return Err("本地项目数据超过 32 MB，请精简项目或修改记录".into());
     }
-    state
-        .db
-        .lock()
-        .unwrap()
-        .execute("UPDATE workspace SET doc=?1 WHERE id=2", [doc])
+    save_workspace(&state.db.lock().unwrap(), &doc)
+}
+
+fn save_workspace(db: &Connection, doc: &str) -> Res<()> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("UPDATE workspace SET doc=?1 WHERE id=2", [&doc])
         .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM task_resume WHERE json_type(?1,'$.projects')='array' AND NOT EXISTS(
+        SELECT 1 FROM json_each(?1,'$.projects') WHERE json_extract(value,'$.id')=project_id)",
+        [&doc],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 #[tauri::command]
@@ -199,18 +215,6 @@ fn cached_observation(
         "hints": obs.hints,
         "bytes": obs.data.len()
     }))
-}
-#[tauri::command]
-fn quick_task(window: WebviewWindow, text: String) -> Res<()> {
-    if window.label() != "quick" || text.len() > 8000 {
-        return Err("输入无效".into());
-    }
-    window.hide().map_err(|e| e.to_string())?;
-    let main = window.get_webview_window("main").ok_or("找不到主窗口")?;
-    let _ = main.unminimize();
-    let _ = main.show();
-    let _ = main.set_focus();
-    main.emit("quick-task", text).map_err(|e| e.to_string())
 }
 fn new_copy(path: &Path, ext: &str, body: &str) -> Res<()> {
     if path.extension().and_then(|x| x.to_str()) != Some(ext) {
@@ -283,7 +287,15 @@ fn set_key(window: WebviewWindow, state: State<Store>, value: String) -> Res<boo
 #[tauri::command]
 fn cancel(app: tauri::AppHandle, state: State<Store>) {
     state.stop.fetch_add(1, Ordering::SeqCst);
-    live::reset(&app, None);
+    // Revoke input immediately. Clean up just the stopped run even if the renderer is gone.
+    if let Some((project, run)) = live::reset(&app, None) {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<Store>();
+            let db = state.db.lock().unwrap();
+            let _ = task::clear_record(&db, &project, Some(&run), None);
+        });
+    }
     desktop::clear_highlight(app);
     desktop::stop_recording();
     planner::reset();
@@ -296,12 +308,8 @@ fn cancel(app: tauri::AppHandle, state: State<Store>) {
 }
 #[tauri::command]
 fn show_quick(app: tauri::AppHandle) -> Res<()> {
-    let main = app
-        .get_webview_window("main")
-        .ok_or("主窗口不可用")?;
-    let _ = main.unminimize();
-    let _ = main.show();
-    let _ = main.set_focus();
+    let main = app.get_webview_window("main").ok_or("主窗口不可用")?;
+    // The renderer requests focus only after the native input gate is closed.
     main.emit("hud-toggle", ()).map_err(|e| e.to_string())
 }
 fn main() {
@@ -338,6 +346,7 @@ fn main() {
                  INSERT OR IGNORE INTO workspace VALUES(2,'');
                  CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
             )?;
+            task::init(&db)?;
             let saved_key = std::env::var("DEEPSEEK_API_KEY")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -360,22 +369,6 @@ fn main() {
                 saved_bounds: Mutex::new(None),
                 hud_pos: Mutex::new(None),
             });
-            let quick_win =
-                WebviewWindowBuilder::new(app, "quick", WebviewUrl::App("index.html".into()))
-                    .title("TeachDesk · 快速输入")
-                    .inner_size(560., 92.)
-                    .resizable(false)
-                    .center()
-                    .always_on_top(true)
-                    .visible(false)
-                    .build()?;
-            let win = quick_win.clone();
-            quick_win.on_window_event(move |e| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                    api.prevent_close();
-                    let _ = win.hide();
-                }
-            });
             let handle = app.handle().clone();
             app.get_webview_window("main")
                 .unwrap()
@@ -393,7 +386,6 @@ fn main() {
             preview_observation,
             export_copy,
             show_quick,
-            quick_task,
             set_key,
             set_compact_mode,
             desktop::windows,
@@ -404,7 +396,13 @@ fn main() {
             desktop::activate,
             cancel,
             planner::reveal_helper,
-            planner::plan
+            planner::plan,
+            task::task_load,
+            task::task_create,
+            task::task_update,
+            task::task_claim,
+            task::task_review,
+            task::task_clear
         ])
         .build(tauri::generate_context!())
         .expect("TeachDesk failed to start")
@@ -434,6 +432,7 @@ mod tests {
             saved_bounds: Mutex::new(None),
             hud_pos: Mutex::new(None),
             observation: Mutex::new(Some(CachedObservation {
+                review_ticket: None,
                 id: "frame".into(),
                 project: "p1".into(),
                 epoch: 1,

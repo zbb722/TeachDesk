@@ -154,7 +154,6 @@ input[type='checkbox'] {
 button,
 .row,
 .inline,
-.quick,
 .line {
   display: flex;
   align-items: center;
@@ -1097,19 +1096,6 @@ kbd {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
 }
 
-.quick {
-  height: 100vh;
-  padding: 18px;
-  gap: 10px;
-  background: var(--bg);
-}
-
-.quick input {
-  flex: 1;
-  border-radius: 999px;
-  padding: 10px 16px;
-}
-
 .screen {
   position: relative;
   align-self: center;
@@ -1480,13 +1466,26 @@ pre {
   gap: 6px;
 }
 
-.mini-input-row input {
+.mini-input-row textarea {
   flex: 1;
   min-width: 0;
+  resize: none;
+  min-height: 34px;
+  max-height: 74px;
   padding: 6px 11px;
+  line-height: 20px;
   font-size: 13px;
-  border-radius: 999px;
+  border-radius: 14px;
 }
+
+.mini-input-row select {
+  max-width: 102px;
+  min-width: 56px;
+  padding: 4px;
+  font-size: 12px;
+}
+.mini-actions:has(button:nth-child(5)) button {padding-inline:6px; gap:3px}
+.mini-actions:has(button:nth-child(5)) kbd {display:none}
 
 .mini-input-row button {
   font-size: 12.5px;
@@ -1519,3 +1518,37 @@ pre {
   opacity: 0.55;
 }
 
+.resume-bar {
+  width: 100%;
+  background: var(--step-bg);
+  border: 1px solid var(--step-border);
+  border-radius: 16px;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.resume-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.resume-info strong {
+  font-size: 13.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resume-info span {
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -17,6 +17,10 @@ import {
   selectReasoningEffort,
   parseModelJson,
   MAX_BATCH_ACTIONS,
+  MAX_TASK_ACTIONS,
+  MAX_TASK_WAITS,
+  noteDispatch,
+  planLimit,
 } from '../src/core.ts'
 
 const target = { name: 'Example', bundle: 'org.example.app' }
@@ -117,7 +121,8 @@ test('reject unsupported inputs, extra fields and out-of-range steps', () => {
     { kind: 'shell' },
   ])
     assert.throws(() => validate([item]))
-  assert.throws(() => validate(Array(21).fill(click)))
+  assert.equal(validate(Array(100).fill(click)).length, 100)
+  assert.throws(() => validate(Array(101).fill(click)))
 })
 test('validate templates and bound input', () => {
   assert.deepEqual(params(validate(steps, true)), ['名称'])
@@ -201,4 +206,33 @@ test('reobserve after transitions and before using new coordinates', () => {
   }
   assert.deepEqual(decision({ actions: [click, type, click], reason: '测试' }).actions, [click, type])
   assert.throws(() => decision({ actions: [enter, { kind: 'invalid' }], reason: '测试' }))
+})
+
+test('allow read-only completion at the action limit, never split a final input batch', () => {
+  const cap = MAX_TASK_ACTIONS
+  assert.equal(cap, 32)
+  const group = decision({ actions: [click, { kind: 'type', text: '120' }], reason: '输入长度' })
+  assert.equal(planLimit(group, cap - 2, 0), undefined)
+  assert.ok(planLimit(group, cap - 1, 0))
+  assert.ok(planLimit(decision({ action: click, reason: '重复' }), cap, 0))
+  assert.equal(planLimit(decision({ done: '已显示结果' }), cap, 0), undefined)
+  assert.equal(planLimit(decision({ blocked: '未显示结果' }), cap, 0), undefined)
+  const wait = decision({ wait: '正在加载' })
+  assert.equal(planLimit(wait, 12, 0), undefined)
+  assert.ok(planLimit(wait, cap, 0))
+  assert.ok(planLimit(wait, 0, MAX_TASK_WAITS))
+  assert.throws(() => decision({ wait: '加载', action: click }))
+})
+test('planning preserves recent attempts separately from the dispatched actions', () => {
+  const attempts = []
+  for (let i = 1; i <= 14; i++) noteDispatch(attempts, i, '步骤' + i)
+  const payload = context(project('测试'), '打开指定模块', target, Array(14).fill(click), undefined, {
+    recentAttempts: attempts,
+    waits: 1,
+  })
+  assert.equal(payload.completed.length, 14)
+  assert.equal(payload.recentAttempts.length, 6)
+  assert.deepEqual(payload.recentAttempts[0], { step: 9, intent: '步骤9' })
+  assert.equal(payload.actionsRemaining, 18)
+  assert.equal(payload.waitsRemaining, 3)
 })

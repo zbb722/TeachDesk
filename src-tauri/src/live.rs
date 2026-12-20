@@ -8,9 +8,11 @@ static LIVE: LazyLock<Mutex<Gate>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
 struct Gate {
+    task: Option<(String, String)>,
     ticket: Option<u64>,
     key: Option<Shortcut>,
     held: bool,
+    editing: bool,
     keyboard: bool,
     ready: bool,
     recording: bool,
@@ -20,7 +22,22 @@ struct Gate {
 
 impl Gate {
     fn accepts(&self, ticket: Option<u64>) -> bool {
-        !self.held && self.ticket == ticket
+        !self.held && !self.editing && self.ticket == ticket
+    }
+    fn pause_input(&mut self, id: u64) -> Res<bool> {
+        if self.ticket != Some(id) || self.held {
+            return Err("当前无法补充指令".into());
+        }
+        Ok(!std::mem::replace(&mut self.editing, true))
+    }
+    fn resume_input(&mut self, id: u64, next: u64) -> Res<()> {
+        if self.ticket != Some(id) || self.held || !self.editing {
+            return Err("当前没有待恢复的指令".into());
+        }
+        self.editing = false;
+        self.resumed = true;
+        self.ticket = Some(next);
+        Ok(())
     }
     fn interrupt(&mut self, ticket: u64, keyboard: bool) -> bool {
         if !self.accepts(Some(ticket)) {
@@ -39,6 +56,19 @@ pub fn guard(ticket: Option<u64>) -> Res<u64> {
         return Err("LIVE_INTERRUPTED".into());
     }
     Ok(GENERATION.load(Ordering::SeqCst))
+}
+
+pub fn guard_task(project: &str, run_id: &str) -> Res<()> {
+    let gate = LIVE.lock().unwrap();
+    if gate
+        .task
+        .as_ref()
+        .is_some_and(|(p, r)| p == project && r == run_id)
+    {
+        Ok(())
+    } else {
+        Err("任务授权已过期".into())
+    }
 }
 
 pub fn remember(ticket: Option<u64>, frame: Option<CachedObservation>, switching: bool) {
@@ -90,10 +120,10 @@ fn signal(app: &tauri::AppHandle, pressed: bool, keyboard: bool, expected: Optio
     );
 }
 
-pub fn reset(app: &tauri::AppHandle, ticket: Option<u64>) {
+pub fn reset(app: &tauri::AppHandle, ticket: Option<u64>) -> Option<(String, String)> {
     let mut gate = LIVE.lock().unwrap();
     if ticket.is_some() && gate.ticket != ticket {
-        return;
+        return None;
     }
     GENERATION.fetch_add(1, Ordering::SeqCst);
     let old = std::mem::take(&mut *gate);
@@ -104,6 +134,7 @@ pub fn reset(app: &tauri::AppHandle, ticket: Option<u64>) {
     if let Some(key) = old.key {
         let _ = app.global_shortcut().unregister(key);
     }
+    old.task
 }
 
 #[tauri::command]
@@ -112,11 +143,14 @@ pub fn live_control(
     op: String,
     ticket: Option<u64>,
     key: Option<String>,
+    project: Option<String>,
+    run_id: Option<String>,
 ) -> Res<Value> {
     main_only(&window)?;
     let app = window.app_handle();
     let state = app.state::<Store>();
     if op == "arm" {
+        let task = project.zip(run_id).ok_or("未指定任务")?;
         if LIVE.lock().unwrap().ticket.is_some() {
             return Err("已有任务正在执行".into());
         }
@@ -138,6 +172,7 @@ pub fn live_control(
         let id = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         *LIVE.lock().unwrap() = Gate {
             ticket: Some(id),
+            task: Some(task),
             key: registered.then_some(shortcut),
             ..Gate::default()
         };
@@ -145,7 +180,7 @@ pub fn live_control(
     }
     let id = ticket.ok_or("任务已结束")?;
     if op == "disarm" {
-        reset(app, Some(id));
+        let _ = reset(app, Some(id));
         return Ok(Value::Null);
     }
     if op == "press" {
@@ -154,29 +189,30 @@ pub fn live_control(
     }
     if op == "pause_for_input" {
         let mut gate = LIVE.lock().unwrap();
-        if gate.ticket != Some(id) {
-            return Err("任务已结束".into());
-        }
-        if !gate.held {
-            gate.held = true;
-            gate.keyboard = false;
-            gate.ready = false;
+        let first = gate.pause_input(id)?;
+        if first {
             GENERATION.fetch_add(1, Ordering::SeqCst);
         }
         drop(gate);
-        desktop::clear_highlight(app.clone());
-        return Ok(json!({"paused": true}));
+        if first {
+            desktop::clear_highlight(app.clone());
+        }
+        // New sends are barred. Let an already submitted input finish before focusing the HUD.
+        return Ok(json!({"pending":state.connection.try_lock().is_err()}));
     }
     if op == "resume_from_input" {
+        let session = state
+            .connection
+            .try_lock()
+            .map_err(|_| "桌面操作尚未结束")?;
+        session
+            .as_ref()
+            .ok_or("请重新连接目标窗口")?
+            .check_owner()?;
         let mut gate = LIVE.lock().unwrap();
-        if gate.ticket != Some(id) {
-            return Err("任务已结束".into());
-        }
-        gate.held = false;
-        gate.ready = false;
-        gate.resumed = true;
-        let next = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-        gate.ticket = Some(next);
+        let next = GENERATION.load(Ordering::SeqCst) + 1;
+        gate.resume_input(id, next)?;
+        GENERATION.store(next, Ordering::SeqCst);
         return Ok(json!({"ticket": next}));
     }
     // Never block the UI thread behind a long DSH operation.
@@ -252,11 +288,17 @@ mod tests {
             ..Default::default()
         };
         assert!(g.accepts(Some(12)));
-        g.held = true;
+        assert!(g.resume_input(12, 13).is_err());
+        assert_eq!(g.pause_input(12), Ok(true));
+        assert_eq!(g.pause_input(12), Ok(false));
         assert!(!g.accepts(Some(12)));
+        assert!(!g.interrupt(12, true));
+        g.resume_input(12, 13).unwrap();
+        assert!(g.resume_input(12, 14).is_err());
+        assert!(g.interrupt(13, true));
+        assert!(g.pause_input(13).is_err());
+        assert!(g.resume_input(13, 14).is_err());
         g.held = false;
-        g.resumed = true;
-        g.ticket = Some(13);
         assert!(!g.accepts(Some(12)));
         assert!(g.accepts(Some(13)));
         assert!(g.resumed);

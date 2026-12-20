@@ -76,37 +76,37 @@ export function resolveSkillLaunchPlan(
     return { mode: 'blocked', reason: '该技能没有可执行步骤', steps: [] }
   }
   const bundle = skill.bundle || '*'
-  if (bundle === '*') {
-    return { mode: 'direct', steps: activeSteps }
+  const switches = activeSteps.filter((s) => s.kind === 'switch')
+  const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase()
+  const dedicated = bundle !== '*'
+  const matchesTarget = (app: string) =>
+    !!opts.target && (same(app, opts.target.bundle) || same(app, opts.target.name))
+  if (
+    dedicated &&
+    switches.some((s) => !same(s.app, bundle) && !(opts.target?.bundle === bundle && matchesTarget(s.app)))
+  ) {
+    return { mode: 'blocked', reason: '单应用技能包含其他应用的切换步骤，请检查技能范围', steps: [] }
   }
   if (opts.scope === 'window') {
-    if (opts.target && opts.target.bundle === bundle) {
-      return { mode: 'direct', steps: activeSteps }
+    if (
+      !opts.target ||
+      (dedicated && opts.target.bundle !== bundle) ||
+      switches.some((s) => !matchesTarget(s.app))
+    ) {
+      return { mode: 'needs_scope_switch', requiredApp: dedicated ? bundle : '多个应用', steps: activeSteps }
     }
-    return {
-      mode: 'needs_scope_switch',
-      requiredApp: bundle,
-      reason: `该技能面向其他应用，是否切换到全局自动模式并运行？`,
-      steps: activeSteps,
-    }
+    // Already constrained to the approved window. No global switch may reach DSH.
+    const local = activeSteps.filter((s) => s.kind !== 'switch')
+    return local.length
+      ? { mode: 'direct', steps: local }
+      : { mode: 'blocked', reason: '已定位到指定窗口', steps: [] }
   }
-  // Global mode: auto-switch if not already focused on the target bundle and step 0 isn't a switch
-  const first = activeSteps[0]
-  const alreadySwitches =
-    first.kind === 'switch' &&
-    (first.app.toLowerCase() === bundle.toLowerCase() ||
-      bundle.toLowerCase().includes(first.app.toLowerCase()))
-  const alreadyOnTarget = opts.target?.bundle === bundle
-  if (alreadyOnTarget || alreadySwitches) {
+  if (activeSteps[0].kind === 'switch' || (opts.target && (!dedicated || opts.target.bundle === bundle)))
     return { mode: 'direct', steps: activeSteps }
-  }
+  if (!dedicated)
+    return { mode: 'blocked', reason: '该技能缺少起始应用，请指定窗口或在第一步添加切换应用', steps: [] }
   const prependSwitch: Step = { kind: 'switch', app: bundle }
-  return {
-    mode: 'direct',
-    requiredApp: bundle,
-    prependSwitch,
-    steps: [prependSwitch, ...activeSteps],
-  }
+  return { mode: 'direct', requiredApp: bundle, prependSwitch, steps: [prependSwitch, ...activeSteps] }
 }
 
 /**
@@ -133,6 +133,22 @@ export function classifyError(raw: unknown): ClassifiedError {
       suggestTakeover: false,
     }
   }
+  if (lower.includes('window_changed') || lower.includes('window_not_found'))
+    return {
+      category: 'surface_changed',
+      title: '界面已变化',
+      detail: '界面已变化，请重新观察后继续',
+      recoverable: true,
+      suggestTakeover: false,
+    }
+  if (msg.includes('APP_NOT_FOUND'))
+    return {
+      category: 'target_not_found',
+      title: '未找到目标应用',
+      detail: '未找到目标应用，请确认应用已安装或已打开',
+      recoverable: true,
+      suggestTakeover: false,
+    }
   if (msg.includes('辅助功能') || msg.includes('录屏') || msg.includes('权限') || msg.includes('运行环境')) {
     return {
       category: 'permission',
@@ -196,7 +212,12 @@ export function classifyError(raw: unknown): ClassifiedError {
       suggestTakeover: false,
     }
   }
-  if (msg.includes('API Key') || msg.includes('模型') || msg.includes('JSON') || msg.includes('DSH 请求失败')) {
+  if (
+    msg.includes('API Key') ||
+    msg.includes('模型') ||
+    msg.includes('JSON') ||
+    msg.includes('DSH 请求失败')
+  ) {
     return {
       category: 'model_error',
       title: '模型规划未完成',

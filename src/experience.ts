@@ -8,6 +8,7 @@ import {
   type Target,
   type Skill,
 } from './core.ts'
+import { parseProgress, type TaskProgress } from './task.ts'
 
 export type Lesson = {
   kind: 'correction' | 'optimization' | 'preference'
@@ -82,11 +83,16 @@ export function feedback() {
 }
 export type Feedback = ReturnType<typeof feedback>
 
-// Keep optional learning metadata out of the executable decision schema.
-export function readPlan(raw: unknown) {
+// Keep optional learning and progress metadata out of the executable decision schema.
+export function readPlan(raw: unknown): {
+  response: ReturnType<typeof decision>
+  lesson: unknown
+  usedExperience: unknown
+  progress?: TaskProgress
+} {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('无法识别模型返回')
-  const { lesson, usedExperience, ...plan } = raw as Record<string, unknown>
-  return { response: decision(plan), lesson, usedExperience }
+  const { lesson, usedExperience, progress, ...plan } = raw as Record<string, unknown>
+  return { response: decision(plan), lesson, usedExperience, progress: parseProgress(progress) }
 }
 
 export function makeExperience(raw: unknown, target: Target, events: Gesture[]): Experience | undefined {

@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>GIS · 空间分析</title>
+  <link rel="stylesheet" href="lab.css" />
+  <style>
+    svg {
+      background: #dfeadf;
+      border: 1px solid #b6cfc2;
+      max-height: 410px;
+    }
+    #list {
+      font-variant-numeric: tabular-nums;
+      color: #3a586b;
+    }
+    #actions {
+      display: grid;
+      gap: 12px;
+    }
+  </style>
+  <header>GIS　 /　 城区监测点 <small>离线模拟 · 平面投影坐标</small></header>
+  <main>
+    <aside>
+      <h2>图层</h2>
+      <label
+        ><input type="checkbox" style="display: inline; width: auto" id="stations" checked /> 监测站　6
+        个点</label
+      >
+      <h3>缓冲区分析</h3>
+      <div>中心图层</div>
+      <div class="row"><button id="campus">学校</button><button id="hospital">医院</button></div>
+      <form id="actions">
+        <label>距离 (米)<input id="radius" type="number" min="1" max="1000" required /></label>
+        <button class="primary" id="buffer">生成缓冲区</button>
+      </form>
+      <button id="select" disabled>按位置选择监测站</button>
+      <button id="export" disabled>导出选中要素</button>
+    </aside>
+    <article>
+      <h2>地图视图</h2>
+      <svg viewBox="0 0 700 410">
+        <defs>
+          <pattern
+            id="roads"
+            width="100"
+            height="80"
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(-9)"
+          >
+            <rect width="100" height="80" fill="#e7ebe6" stroke="#fff" stroke-width="8" />
+            <rect x="10" y="10" width="38" height="42" fill="#d9e1dd" />
+          </pattern>
+        </defs>
+        <rect width="700" height="410" fill="url(#roads)" />
+        <path d="M0 395C320 250 425 480 700 205" fill="none" stroke="#a6d2e5" stroke-width="26" />
+        <rect x="80" y="48" width="82" height="100" fill="#abd2a8" />
+        <circle id="area" r="0" stroke="#298c71" stroke-dasharray="5 3" stroke-width="2" fill="#47997133" />
+        <path fill="#2d4654" d="M340 203h14v14h-14zM523 103h14v14h-14z" />
+        <text x="361" y="215">学校</text>
+        <text x="545" y="115">医院</text>
+        <g id="points"></g>
+        <path d="M30 368v8h150v-8" fill="none" stroke="#233547" stroke-width="2" />
+        <text x="85" y="366">500 m</text>
+      </svg>
+      <p id="list">选择中心图层并设置缓冲距离</p>
+      <output id="result"></output>
+    </article>
+  </main>
+  <dialog id="formats">
+    <h2>导出选中要素</h2>
+    <p id="count"></p>
+    <div class="row"><button>GeoJSON</button><button>CSV</button><button>取消</button></div>
+  </dialog>
+  <script>
+    const $ = (id) => document.getElementById(id)
+    const sites = [
+      [100, 180],
+      [650, 120],
+      [-360, -150],
+      [-300, 400],
+      [-810, 310],
+      [450, -350],
+    ]
+    let origin,
+      meters,
+      chosen = []
+    function paint() {
+      $('points').innerHTML = $('stations').checked
+        ? sites
+            .map(([x, y], i) => {
+              const label = String.fromCharCode(65 + i)
+              return `<g transform="translate(${347 + x * 0.3} ${210 - y * 0.3})"><circle r="9" fill="${chosen.includes(label) ? '#cc5627' : '#26699d'}" stroke="#fff" stroke-width="2"/><text x="12" y="5">${label}</text></g>`
+            })
+            .join('')
+        : ''
+    }
+    function reset() {
+      chosen = []
+      $('area').setAttribute('r', 0)
+      $('select').disabled = $('export').disabled = true
+      $('result').textContent = ''
+      $('list').textContent = '选择中心图层并设置缓冲距离'
+      paint()
+    }
+    for (const id of ['campus', 'hospital'])
+      $(id).onclick = () => {
+        origin = id === 'campus' ? [0, 0] : [610, 100 / 0.3]
+        for (const name of ['campus', 'hospital']) $(name).setAttribute('aria-pressed', name === id)
+        reset()
+      }
+    $('radius').oninput = $('stations').onchange = reset
+    $('actions').onsubmit = (e) => {
+      e.preventDefault()
+      reset()
+      if (!origin) {
+        $('list').textContent = '请先选择中心图层'
+        return
+      }
+      meters = $('radius').valueAsNumber
+      const circle = $('area')
+      circle.setAttribute('cx', 347 + origin[0] * 0.3)
+      circle.setAttribute('cy', 210 - origin[1] * 0.3)
+      circle.setAttribute('r', meters * 0.3)
+      $('list').textContent =
+        document.querySelector('[aria-pressed=true]').textContent + ' · 缓冲半径 ' + meters + ' m'
+      $('select').disabled = !$('stations').checked
+    }
+    $('select').onclick = () => {
+      chosen = sites.flatMap(([x, y], i) =>
+        Math.hypot(x - origin[0], y - origin[1]) <= meters ? [String.fromCharCode(65 + i)] : [],
+      )
+      $('export').disabled = !chosen.length
+      $('list').textContent =
+        meters + ' m 缓冲区内已选择 ' + chosen.length + ' 个监测站　' + chosen.join('、')
+      paint()
+    }
+    $('export').onclick = () => {
+      $('count').textContent = $('list').textContent
+      $('formats').showModal()
+    }
+    for (const button of document.querySelectorAll('dialog button'))
+      button.onclick = () => {
+        $('formats').close()
+        if (button.textContent !== '取消')
+          $('result').textContent = '模拟导出成功　' + button.textContent + ' · ' + chosen.join('、')
+      }
+    paint()
+  </script>
+</html>

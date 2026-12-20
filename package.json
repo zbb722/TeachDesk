@@ -14,7 +14,11 @@
     "test:native": "node tests/native.mjs",
     "test:transitions": "node tests/transitions.mjs",
     "test:ui": "node tests/ui.mjs",
-    "package:windows": "tauri build --bundles nsis"
+    "package:windows": "tauri build --bundles nsis",
+    "test:engineering": "node tests/engineering.mjs",
+    "test:editor": "node tests/engineering.mjs --editor",
+    "test:planning": "node --experimental-strip-types tests/planning.mjs",
+    "test:recovery": "node --experimental-strip-types tests/recovery.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

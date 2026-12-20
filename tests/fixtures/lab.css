@@ -1,0 +1,156 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #eff3f5;
+  color: #233547;
+  font:
+    15px system-ui,
+    sans-serif;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  background: #1b3244;
+  color: white;
+  padding: 15px 24px;
+  font-weight: 600;
+}
+header small {
+  margin-left: auto;
+  color: #c0d5de;
+  font-weight: 400;
+}
+main {
+  display: grid;
+  grid-template-columns: 270px 1fr;
+  min-height: calc(100vh - 58px);
+  gap: 1px;
+  background: #d0dbe2;
+}
+aside,
+article,
+section,
+nav {
+  background: white;
+  padding: 24px;
+}
+aside {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+article {
+  background: #f6f8fa;
+}
+h1,
+h2,
+h3,
+p {
+  margin: 0 0 14px;
+}
+h1 {
+  font-size: 26px;
+}
+h2 {
+  font-size: 18px;
+}
+h3 {
+  font-size: 16px;
+}
+p,
+small {
+  color: #52697c;
+  line-height: 1.6;
+}
+button,
+input {
+  font: inherit;
+  color: inherit;
+  padding: 9px 13px;
+  border: 1px solid #c0ced6;
+  border-radius: 6px;
+  background: white;
+}
+input {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+}
+button {
+  cursor: pointer;
+}
+button:hover:not(:disabled),
+button[aria-pressed='true'] {
+  color: #016555;
+  background: #e1f5ef;
+  border-color: #308d7a;
+}
+button.primary {
+  background: #087965;
+  color: white;
+  border-color: #087965;
+}
+button:disabled {
+  opacity: 0.47;
+  cursor: default;
+}
+.row,
+nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+nav {
+  padding: 12px 20px;
+  border-bottom: 1px solid #cedbe2;
+}
+section {
+  border-radius: 10px;
+  border: 1px solid #d4dfe5;
+}
+svg {
+  width: 100%;
+  height: auto;
+  max-height: 440px;
+  display: block;
+  margin: 12px auto;
+}
+output {
+  display: block;
+  margin-top: 14px;
+  font-weight: 600;
+  color: #12665c;
+}
+dialog {
+  min-width: 340px;
+  border: 1px solid #bacad4;
+  border-radius: 12px;
+  padding: 24px;
+  color: inherit;
+}
+dialog::backdrop {
+  background: #142b4166;
+}
+dialog button {
+  margin-top: 16px;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+th,
+td {
+  padding: 7px 10px;
+  border-bottom: 1px solid #d9e1e6;
+}
+@media (max-width: 750px) {
+  main {
+    grid-template-columns: 1fr;
+  }
+}

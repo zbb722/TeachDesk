@@ -21,12 +21,42 @@ use platform::{visible, KEYBOARD};
 pub struct Target {
     pid: i32,
     id: u32,
-    bundle: String,
-    name: String,
+    pub(super) bundle: String,
+    pub(super) name: String,
     width: u32,
     height: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
+}
+// Match persistent identities before labels. Never guess between unrelated windows.
+fn select_window(wins: &[Target], query: &str, current: Option<&Target>) -> Res<Option<Target>> {
+    let q = query.trim().to_lowercase();
+    let rank = |t: &Target| {
+        if t.bundle.to_lowercase() == q {
+            0
+        } else if t.name.to_lowercase() == q {
+            1
+        } else if q.chars().count() >= 3
+            && !q.contains(['.', '#'])
+            && t.name.to_lowercase().split_whitespace().any(|w| w == q)
+        {
+            2
+        } else {
+            3
+        }
+    };
+    let Some(best) = wins.iter().map(rank).filter(|n| *n < 3).min() else {
+        return Ok(None);
+    };
+    let mut matches = wins.iter().filter(|w| rank(w) == best);
+    let first = matches.next().unwrap();
+    if matches.next().is_none() {
+        return Ok(Some(first.clone()));
+    }
+    if let Some(bound) = current.filter(|t| rank(t) == best && wins.contains(t)) {
+        return Ok(Some(bound.clone()));
+    }
+    Err("存在多个匹配窗口，请指定要操作的窗口".into())
 }
 impl PartialEq for Target {
     fn eq(&self, other: &Self) -> bool {
@@ -152,6 +182,21 @@ impl Action {
             Action::Scroll { .. } => "scroll",
             Action::Type { .. } => "type",
             Action::Key { .. } => "key",
+        }
+    }
+    fn safe_summary(&self) -> String {
+        match self {
+            Action::Click { .. } => "点击界面元素".into(),
+            Action::Button { .. } => "点击按钮".into(),
+            Action::Switch { .. } => "切换应用".into(),
+            Action::Scroll { delta, .. } => if *delta > 0 {
+                "向上滚动"
+            } else {
+                "向下滚动"
+            }
+            .into(),
+            Action::Type { .. } => "输入文字".into(),
+            Action::Key { key } => format!("按键 {key}"),
         }
     }
 }
@@ -518,6 +563,61 @@ impl Session {
             return Err("当前未处于全局自动模式".into());
         }
         let q = query.trim();
+        Self::check_global_app(q)?;
+        let wins = visible()?;
+        let matched = select_window(&wins, q, self.current_target.as_ref())?;
+        if let Some(t) = matched {
+            return self.switch_window(t, state, epoch);
+        }
+        if cfg!(windows) {
+            return Err(format!("未找到正在运行的「{q}」窗口，请先打开该应用"));
+        }
+        let launch_code = format!(
+            r#"{{ const found = (await cua.findApps({})).filter(a => {{
+              const id = (a.id || '').toLowerCase();
+              return !['app.teachdesk.desktop','com.apple.systempreferences','com.apple.terminal','com.googlecode.iterm2','com.apple.scripteditor2','com.apple.keychainaccess','com.apple.finder','com.apple.securityagent','com.apple.passwords','com.mitchellh.ghostty','dev.warp.warp-stable'].includes(id);
+            }});
+            if (!found.length) throw Error("APP_NOT_FOUND");
+            const exact = found.filter(a => (a.displayName || '').toLowerCase() === {} || (a.id || '').toLowerCase() === {});
+            if (exact.length !== 1) throw Error("APP_NOT_FOUND");
+            const pick = exact[0];
+            const key = pick.identity || pick.id;
+            let appObj = apps.get(key);
+            if (!appObj) {{ appObj = await cua.getApp(key); apps.set(key, appObj); }}
+            try {{ await appObj.show(); }} catch {{}}
+            try {{ await appObj.activate(); }} catch {{}}
+            let ws = [];
+            for (let i = 0; i < 12; i++) {{
+              ws = (await appObj.getWindows()).filter(w => w.isOnScreen);
+              if (ws.length) break;
+              await new Promise(r => setTimeout(r, 150));
+            }}
+            if (ws.length !== 1) throw Error("WINDOW_CHANGED");
+            targetApp = appObj;
+            surface = await targetApp.getWindow(ws[0].windowId);
+            activeSurface = surface; observedView = null;
+            inspect(JSON.stringify({{ windowId: surface.windowId, id: pick.id || '', name: pick.displayName || {} }})); }}"#,
+            json!(q),
+            json!(q.to_lowercase()),
+            json!(q.to_lowercase()),
+            json!(q)
+        );
+        let launched = self.call(&launch_code, true, state, epoch)?;
+        let after = visible()?;
+        let lid = launched["id"].as_str().unwrap_or("").to_lowercase();
+        let next_target = after
+            .into_iter()
+            .find(|w| {
+                launched["windowId"] == w.id.to_string()
+                    && !lid.is_empty()
+                    && w.bundle.eq_ignore_ascii_case(&lid)
+            })
+            .ok_or("未识别新窗口，请重新选择")?;
+        self.surface_id = next_target.id;
+        self.current_target = Some(next_target.clone());
+        Ok(json!({ "dispatched": true, "target": next_target }))
+    }
+    fn check_global_app(q: &str) -> Res<()> {
         let ql = q.to_lowercase();
         if [
             "terminal",
@@ -543,70 +643,15 @@ impl Session {
         {
             return Err("安全限制：全局模式禁止操作终端、密码或系统设置类应用".into());
         }
-        let wins = visible()?;
-        let matched = wins
-            .iter()
-            .find(|w| w.name.eq_ignore_ascii_case(q) || w.bundle.eq_ignore_ascii_case(q))
-            .or_else(|| {
-                wins.iter().find(|w| {
-                    w.name.to_lowercase().contains(&ql) || w.bundle.to_lowercase().contains(&ql)
-                })
-            })
-            .cloned();
-        if let Some(t) = matched {
-            return self.switch_window(t, state, epoch);
-        }
-        if cfg!(windows) {
-            return Err(format!("未找到正在运行的「{q}」窗口，请先打开该应用"));
-        }
-        let launch_code = format!(
-            r#"{{ const found = (await cua.findApps({})).filter(a => {{
-              const id = (a.id || '').toLowerCase();
-              return !['app.teachdesk.desktop','com.apple.systempreferences','com.apple.terminal','com.googlecode.iterm2','com.apple.scripteditor2','com.apple.keychainaccess','com.apple.finder','com.apple.securityagent','com.apple.passwords','com.mitchellh.ghostty','dev.warp.warp-stable'].includes(id);
-            }});
-            if (!found.length) throw Error("APP_NOT_FOUND");
-            const pick = found.find(a => (a.displayName || '').toLowerCase() === {} || (a.id || '').toLowerCase() === {}) || found[0];
-            const key = pick.identity || pick.id;
-            let appObj = apps.get(key);
-            if (!appObj) {{ appObj = await cua.getApp(key); apps.set(key, appObj); }}
-            try {{ await appObj.show(); }} catch {{}}
-            try {{ await appObj.activate(); }} catch {{}}
-            let ws = [];
-            for (let i = 0; i < 12; i++) {{
-              ws = (await appObj.getWindows()).filter(w => w.isOnScreen);
-              if (ws.length) break;
-              await new Promise(r => setTimeout(r, 150));
-            }}
-            if (!ws.length) throw Error("WINDOW_CHANGED");
-            targetApp = appObj;
-            surface = await targetApp.getWindow(ws[0].windowId);
-            activeSurface = surface; observedView = null;
-            inspect(JSON.stringify({{ windowId: surface.windowId, id: pick.id || '', name: pick.displayName || {} }})); }}"#,
-            json!(q),
-            json!(ql),
-            json!(ql),
-            json!(q)
-        );
-        let launched = self.call(&launch_code, true, state, epoch)?;
-        let after = visible()?;
-        let lid = launched["id"].as_str().unwrap_or("").to_lowercase();
-        let lname = launched["name"].as_str().unwrap_or(q).to_lowercase();
-        let next_target = after
-            .into_iter()
-            .find(|w| {
-                launched["windowId"] == w.id.to_string()
-                    && ((!lid.is_empty() && w.bundle.to_lowercase() == lid)
-                        || w.name.to_lowercase().contains(&lname)
-                        || w.name.to_lowercase().contains(&ql))
-            })
-            .ok_or("未识别新窗口，请重新选择")?;
-        self.surface_id = next_target.id;
-        self.current_target = Some(next_target.clone());
-        Ok(json!({ "dispatched": true, "target": next_target }))
+        Ok(())
     }
     fn switch_window(&mut self, t: Target, state: &Store, epoch: u64) -> Res<Value> {
+        self.bind_visible(t, state, epoch, true)
+    }
+    fn bind_visible(&mut self, t: Target, state: &Store, epoch: u64, activate: bool) -> Res<Value> {
+        Self::check_global_app(&format!("{} {}", t.name, t.bundle))?;
         let sel = platform::selector(&t)?;
-        let activate_js = if cfg!(target_os = "macos") && !platform::foreground(&t) {
+        let activate_js = if activate && cfg!(target_os = "macos") && !platform::foreground(&t) {
             "try { await targetApp.activate(); } catch {}"
         } else {
             ""
@@ -628,7 +673,7 @@ impl Session {
             activate_js
         );
         self.call(&code, true, state, epoch)?;
-        if cfg!(windows) {
+        if activate && cfg!(windows) {
             platform::activate(&t);
         }
         self.surface_id = t.id;
@@ -776,23 +821,33 @@ impl Session {
             };
             let (mut expression, _) = action.encode()?;
             if let Action::Button { name } = &action {
-                let rows = match self.buttons(t, project, state, epoch) {
-                    Err(e) if view_error(&e) => return self.changed(false),
-                    other => other?,
-                };
-                let found = rows
-                    .iter()
-                    .find(|b| b.name == *name)
-                    .cloned()
-                    .or_else(|| {
-                        let target_norm = name.trim().to_lowercase();
-                        let mut fuzzy: Vec<_> = rows
-                            .into_iter()
-                            .filter(|b| b.name.trim().to_lowercase() == target_norm)
-                            .collect();
-                        (fuzzy.len() == 1).then(|| fuzzy.remove(0))
-                    })
-                    .ok_or("没有找到唯一、可用的同名按钮，请改用坐标点击或重试")?;
+                // A solver or dialog may still be loading. Retry only reads, never the press.
+                let mut found = None;
+                for delay in [0, 100, 200, 400, 800, 1200] {
+                    if delay > 0 {
+                        for _ in 0..delay / 50 {
+                            thread::sleep(Duration::from_millis(50));
+                            active(state, epoch)?;
+                            live::guard(self.ticket)?;
+                        }
+                        let ready = self.check_ready(t, project, state, epoch)?;
+                        if ready["surfaceChanged"] == true {
+                            return self.changed(false);
+                        }
+                        if ready["foreground"] != true && !platform::desk_front() {
+                            return Err("目标窗口已失焦，已停止执行".into());
+                        }
+                    }
+                    let rows = match self.buttons(t, project, state, epoch) {
+                        Err(e) if view_error(&e) => return self.changed(false),
+                        other => other?,
+                    };
+                    if let Some(button) = rows.into_iter().find(|b| b.name == *name) {
+                        found = Some(button);
+                        break;
+                    }
+                }
+                let found = found.ok_or("没有找到唯一、可用的同名控件，请检查窗口或调整步骤")?;
                 let [x, y, w, h] = found.rect;
                 point = Some(((x + w / 2.).round() as i32, (y + h / 2.).round() as i32));
                 expression = format!("activeSurface.invoke('{}')", found.id);
@@ -993,6 +1048,11 @@ pub async fn desktop(
     include_image: Option<bool>,
     highlight: Option<bool>,
     ticket: Option<u64>,
+    run_id: Option<String>,
+    action_id: Option<String>,
+    action_ordinal: Option<u64>,
+    task_revision: Option<i64>,
+    verify_only: Option<bool>,
 ) -> Res<Value> {
     main_only(&window)?;
     let app = window.app_handle().clone();
@@ -1011,11 +1071,9 @@ pub async fn desktop(
             return Err("已拒绝，未开启全局模式".into());
         }
     } else if op != "check" && op != "disconnect" {
-        if op == "connect" || op == "buttons" {
+        if op == "connect" {
             let t = target.as_ref().ok_or("请先选择目标窗口")?;
-            if op == "connect" {
-                verify(t, &project, &state)?;
-            }
+            verify(t, &project, &state)?;
         }
         let text = match op.as_str() {
             "connect" => Some(
@@ -1067,6 +1125,10 @@ pub async fn desktop(
             }
             if op == "connect_global" {
                 session.bind_global(&project, &state, epoch)?;
+                if let Some(t)=target.as_ref(){
+                    if !platform::current(t)? || !visible()?.contains(t){return Err(TARGET_LOST.into());}
+                    session.bind_visible(t.clone(),&state,epoch,false)?;
+                }
             } else {
                 session.bind(&project, target.as_ref().unwrap(), &state, epoch)?;
             }
@@ -1083,6 +1145,8 @@ pub async fn desktop(
         let had_target = session.current_target.is_some();
         session.ticket = ticket;
         if op == "buttons" {
+            session.current_target.as_ref().ok_or("未连接目标窗口")?;
+            if target.is_none() { session.check_owner()?; }
             let rows = session.buttons(target.as_ref(), &project, &state, epoch)?;
             return Ok(json!(rows));
         }
@@ -1090,6 +1154,39 @@ pub async fn desktop(
             return session.check_ready(target.as_ref(), &project, &state, epoch);
         }
         let switching = matches!(action, Some(Action::Switch{..}));
+        let prepared_action = if op == "execute" {
+            if ticket.is_some()!=run_id.is_some(){return Err("任务授权与断点不匹配".into())}
+            if let Some(ref rid) = run_id {
+                live::guard_task(&project,rid)?;
+                session.verify_scope(target.as_ref(),&project,&state,epoch)?;
+                let aid = action_id.as_deref().ok_or("缺少动作标识")?;
+                let act_ref = action.as_ref().ok_or("缺少动作")?;
+                let db = state.db.lock().unwrap();
+                task::verify_current_project(&db,&project)?;
+                let record=task::load_record(&db,&project,task::now_ms())?.ok_or("找不到任务断点")?;
+                if record["revision"].as_i64()!=task_revision || (record["body"]["scope"]=="global")!=session.global.is_some()
+                    || (session.global.is_none() && target.as_ref().is_none_or(|t|record["body"]["target"]["bundle"]!=t.bundle)){
+                    return Err("任务版本或范围已变化".into());
+                }
+                let prep = task::begin_action(
+                    &db,
+                    &project,
+                    rid,
+                    aid,
+                    action_ordinal.unwrap_or(0),
+                    act_ref.kind_name(),
+                    &act_ref.safe_summary(),
+                    verify_only.unwrap_or(false),
+                    task::now_ms(),
+                )?;
+                drop(db);
+                Some(prep)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if op == "execute" || op == "observe" {
             let old = state.observation.lock().unwrap().take();
             if op == "execute" { live::remember(ticket,old,switching); }
@@ -1099,6 +1196,8 @@ pub async fn desktop(
         } else if op == "observe" && highlight == Some(true) {
             session.cue(None);
         }
+        active(&state,epoch)?;
+        live::guard(ticket)?;
         let mut result = session.apply(
             target.as_ref(),
             &project,
@@ -1106,8 +1205,28 @@ pub async fn desktop(
             &state,
             epoch,
         );
+        if let Some(ref prep) = prepared_action {
+            let outcome = match &result {
+                Ok(v) if v["surfaceChanged"] == true && v["dispatched"] == false => {
+                    task::ActionOutcome::NotDispatched
+                }
+                Ok(v) if v["dispatched"] == true => task::ActionOutcome::Dispatched,
+                _ => task::ActionOutcome::Unknown,
+            };
+            let db = state.db.lock().unwrap();
+            {
+                let (rev,count)=task::finish_with_target(&db,prep,outcome,task::now_ms(),session.current_target.as_ref())?;
+                if let Ok(ref mut v) = result {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("_taskRevision".into(), json!(rev));
+                        obj.insert("_actionCount".into(), json!(count));
+                    }
+                }
+            }
+        }
         active(&state,epoch)?;
         let unbound = session.current_target.is_none();
+        let observed_surface = session.surface_id;
         if resuming && result.is_ok() && had_target {
             session.takeover_target()?.ok_or("接管的窗口已关闭，已停止执行")?;
         }
@@ -1135,6 +1254,13 @@ pub async fn desktop(
                 let bytes = data.len();
                 let obs_id = uuid::Uuid::new_v4().to_string();
                 let mut out = json!({"observationId":obs_id,"mimeType":mime,"bytes":bytes,"hintCount":hint_count});
+                // Equality hint for the active run only. Never persist frames or send the stamp to the model.
+                if ticket.is_some() {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut stamp=DefaultHasher::new();
+                    (observed_surface, &data, &hints).hash(&mut stamp);
+                    out["viewStamp"]=json!(stamp.finish().to_string());
+                }
                 if unbound {out["unbound"]=json!(true);}
                 if include_image == Some(true) || mime == "text/plain" {
                     out["data"] = json!(data);
@@ -1142,7 +1268,7 @@ pub async fn desktop(
                 }
                 let mut cache = state.observation.lock().unwrap();
                 active(&state, epoch)?;
-                *cache = Some(CachedObservation { id:obs_id, project, epoch, mime_type:mime, data, hints });
+                *cache = Some(CachedObservation { review_ticket:None,id:obs_id, project, epoch, mime_type:mime, data, hints });
                 return Ok(out);
             }
         }
@@ -1155,6 +1281,26 @@ pub async fn desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identity_precedes_labels_and_ambiguous_windows_stop() {
+        let t = Target {
+            pid: 10,
+            id: 1,
+            name: "Test Editor".into(),
+            bundle: "org.example.editor".into(),
+            width: 100,
+            height: 100,
+            icon: None,
+        };
+        let other = Target { id: 2, ..t.clone() };
+        let wins = [t.clone(), other];
+        assert!(select_window(&wins, "Editor", None).is_err());
+        assert_eq!(
+            select_window(&wins, "org.example.editor", Some(&t)).unwrap(),
+            Some(t)
+        );
+        assert!(select_window(&wins, "org.example", None).unwrap().is_none());
+    }
     #[test]
     fn transient_reads_are_bounded_and_never_retry_denials() {
         let mut attempts = 0;
@@ -1380,6 +1526,11 @@ fn disposable_window() {
         };
         assert_eq!(press(&mut session).unwrap()["dispatched"], true);
         thread::sleep(Duration::from_millis(200));
+        // The click both navigates and removes the named control. Check each guard.
+        let stale = press(&mut session).unwrap();
+        assert_eq!(stale["surfaceChanged"], true);
+        assert_eq!(stale["dispatched"], false);
+        observe(&mut session);
         assert!(press(&mut session).unwrap_err().contains("唯一"));
         println!("Verified named button moved from {before} to {moved}, missing button rejected");
     }
@@ -1463,7 +1614,7 @@ fn disposable_transition() {
             Some(t)
         } else {
             session.bind_global("test", &state, 0).unwrap();
-            session.switch_window(t.clone(), &state, 0).unwrap();
+            session.bind_visible(t.clone(), &state, 0, false).unwrap();
             None
         };
         let observe = |s: &mut Session| s.apply(target, "test", None, &state, 0).unwrap();
@@ -1502,3 +1653,7 @@ fn disposable_transition() {
         sync("done");
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "desktop_professional.rs"]
+mod professional;

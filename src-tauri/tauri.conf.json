@@ -24,7 +24,7 @@
     ],
     "security": {
       "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost 'self'",
-      "capabilities": [{"identifier":"events","windows":["main","quick"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging"]}]
+      "capabilities": [{"identifier":"events","windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging"]}]
     }
   },
   "bundle": { "active":true, "targets":["app"], "icon":["icons/icon.png","icons/icon.icns","icons/icon.ico"], "macOS":{"minimumSystemVersion":"14.0"} }

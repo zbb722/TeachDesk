@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>Origin 绘图练习</title>
+  <link rel="stylesheet" href="lab.css" />
+  <style>
+    main {
+      grid-template-columns: 330px 1fr;
+    }
+    aside {
+      gap: 10px;
+    }
+    aside button {
+      padding: 7px 11px;
+    }
+  </style>
+  <header>Origin　 /　 实验数据 <small>离线模拟 · 工作簿 01</small></header>
+  <main>
+    <aside>
+      <h2>工作表</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>时间 (s)</th>
+            <th>温度 (℃)</th>
+            <th>压力 (kPa)</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <h3>指定列</h3>
+      <div class="row" id="x">X</div>
+      <div class="row" id="y">Y</div>
+      <div class="row"><button id="scatter">散点图</button><button id="line">折线图</button></div>
+      <button id="fit" disabled>线性拟合</button
+      ><button class="primary" id="export" disabled>导出图形</button>
+    </aside>
+    <article>
+      <section>
+        <h2 id="title">图形预览</h2>
+        <svg viewBox="0 0 570 350"></svg>
+        <p id="summary">请选择 X、Y 列和图形类型</p>
+      </section>
+      <output id="result"></output>
+    </article>
+  </main>
+  <dialog id="options">
+    <h2>导出图形</h2>
+    <div id="format" class="row">格式</div>
+    <div id="dpi" class="row">分辨率</div>
+    <button id="save" class="primary">确认导出</button>
+    <button onclick="this.closest('dialog').close()">取消</button>
+  </dialog>
+  <script>
+    const $ = (id) => document.getElementById(id)
+    const names = ['时间', '温度', '压力']
+    const data = [
+      [0, 20, 96],
+      [1, 23, 99],
+      [2, 27, 98],
+      [3, 28, 97],
+      [4, 33, 101],
+      [5, 34, 106],
+      [6, 39, 108],
+    ]
+    document.querySelector('tbody').innerHTML = data
+      .map((row) => '<tr>' + row.map((v) => '<td>' + v + '</td>').join('') + '</tr>')
+      .join('')
+    let chart = '',
+      fit = false
+    const selected = { x: -1, y: -1 }
+    function choices(id, labels) {
+      labels.forEach((text, i) => {
+        const b = document.createElement('button')
+        b.textContent = text
+        b.setAttribute('aria-label', id === 'x' || id === 'y' ? id.toUpperCase() + ' ' + text : text)
+        const choose = () => {
+          selected[id] = i
+          for (const item of $(id).querySelectorAll('button')) item.setAttribute('aria-pressed', item === b)
+          $('result').textContent = ''
+          if (id === 'x' || id === 'y') {
+            chart = ''
+            fit = false
+            draw()
+          }
+        }
+        b.onclick = choose
+        $(id).append(b)
+        if (!i && id !== 'x' && id !== 'y') choose()
+      })
+    }
+    choices('x', names)
+    choices('y', names)
+    const formats = ['PNG', 'TIFF'],
+      resolutions = ['300 dpi', '600 dpi']
+    choices('format', formats)
+    choices('dpi', resolutions)
+    function draw() {
+      const { x, y } = selected,
+        svg = document.querySelector('svg')
+      const valid = x >= 0 && y >= 0 && x !== y
+      $('scatter').disabled = $('line').disabled = !valid
+      $('fit').disabled = $('export').disabled = !chart
+      $('title').textContent = chart || '图形预览'
+      $('summary').textContent = chart ? names[x] + ' / ' + names[y] : '请指定不同的 X、Y 列和图形类型'
+      $('result').textContent = ''
+      svg.innerHTML = '<path d="M62 20V300H548" stroke="#284355" stroke-width="2" fill="none"/>'
+      if (!chart) return
+      const range = (j) => [Math.min(...data.map((r) => r[j])), Math.max(...data.map((r) => r[j]))]
+      const [xmin, xmax] = range(x),
+        [ymin, ymax] = range(y)
+      const X = (v) => 80 + (450 * (v - xmin)) / (xmax - xmin),
+        Y = (v) => 280 - (235 * (v - ymin)) / (ymax - ymin)
+      for (const row of data) {
+        const a = X(row[x]),
+          b = Y(row[y])
+        svg.innerHTML += `<circle cx="${a}" cy="${b}" r="5" fill="#147b82"/><text x="${a}" y="321" text-anchor="middle">${row[x]}</text><text x="${a}" y="${b - 12}" text-anchor="middle">${row[y]}</text>`
+      }
+      if (chart === '折线图')
+        svg.innerHTML +=
+          '<polyline fill="none" stroke="#147b82" points="' +
+          data.map((r) => X(r[x]) + ',' + Y(r[y])).join(' ') +
+          '"/>'
+      if (fit) {
+        const mean = (j) => data.reduce((s, r) => s + r[j], 0) / data.length
+        const mx = mean(x),
+          my = mean(y)
+        const m =
+          data.reduce((s, r) => s + (r[x] - mx) * (r[y] - my), 0) /
+          data.reduce((s, r) => s + (r[x] - mx) ** 2, 0)
+        const b = my - m * mx
+        svg.innerHTML += `<line x1="${X(xmin)}" x2="${X(xmax)}" y1="${Y(xmin * m + b)}" y2="${Y(xmax * m + b)}" stroke="#cc6338" stroke-width="2"/>`
+        $('summary').textContent += ' · 线性拟合　y = ' + m.toFixed(3) + 'x + ' + b.toFixed(3)
+      }
+    }
+    for (const id of ['line', 'scatter'])
+      $(id).onclick = () => {
+        chart = $(id).textContent
+        fit = false
+        draw()
+      }
+    $('fit').onclick = () => {
+      fit = true
+      draw()
+    }
+    $('export').onclick = () => $('options').showModal()
+    $('save').onclick = () => {
+      $('options').close()
+      $('result').textContent =
+        '模拟导出成功　' +
+        names[selected.x] +
+        ' / ' +
+        names[selected.y] +
+        ' · ' +
+        chart +
+        (fit ? ' · 线性拟合' : '') +
+        ' · ' +
+        formats[selected.format] +
+        ' ' +
+        resolutions[selected.dpi]
+    }
+    draw()
+  </script>
+</html>

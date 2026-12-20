@@ -12,7 +12,17 @@ import {
   MousePointer2,
   Sparkles,
 } from 'lucide-react'
-import { bind, params, checkText, validate, uid, keys, type Skill, type Step } from './core.ts'
+import {
+  MAX_SKILL_STEPS,
+  bind,
+  params,
+  checkText,
+  validate,
+  uid,
+  keys,
+  type Skill,
+  type Step,
+} from './core.ts'
 import {
   describeSemanticStep,
   detectParamCandidates,
@@ -123,6 +133,7 @@ type Props = {
 export function Studio({ bundle, skills, draft, setDraft, save, remove, run, notify, teach }: Props) {
   const [open, setOpen] = useState<Skill>()
   const [values, setValues] = useState<Record<string, string>>({})
+  const [expanded, setExpanded] = useState<string>()
   const [showTech, setShowTech] = useState<Record<string, boolean>>({})
 
   function execute(s: Skill) {
@@ -221,13 +232,26 @@ export function Studio({ bundle, skills, draft, setDraft, save, remove, run, not
               </div>
             </div>
             {s.note && <p>{s.note}</p>}
-            {semantic.map((item, i) => (
+            {semantic.slice(0, expanded === s.id || techOpen ? semantic.length : 5).map((item, i) => (
               <div className="line" key={item.id || i}>
                 <b>{i + 1}</b>
-                <span className="grow">{item.intent}</span>
-                {techOpen && <span className="step-tech">{stepTechnicalSummary(item.step, item.target)}</span>}
+                <span className="grow">
+                  {item.intent}
+                  {item.verifyButton && ' → 核对「' + item.verifyButton + '」'}
+                </span>
+                {techOpen && (
+                  <span className="step-tech">{stepTechnicalSummary(item.step, item.target)}</span>
+                )}
               </div>
             ))}
+            {semantic.length > 5 && !techOpen && (
+              <button
+                className="quiet-link"
+                onClick={() => setExpanded(expanded === s.id ? undefined : s.id)}
+              >
+                {expanded === s.id ? '收起步骤' : '展开全部 ' + semantic.length + ' 步'}
+              </button>
+            )}
             <div className="row split">
               <button
                 className="quiet-link"
@@ -313,16 +337,22 @@ function Editor({
         return {
           ...item,
           step: next,
-          intent: item.manualDescription ? item.intent : describeSemanticStep(next, item.target, appLabel),
+          // An old label or locator must not describe a newly edited action.
+          target: undefined,
+          expected: undefined,
+          verifyButton: undefined,
+          confidence: undefined,
+          reason: undefined,
+          manualDescription: false,
+          status: 'kept',
+          intent: describeSemanticStep(next, undefined, appLabel),
         }
       }),
     )
   }
 
   function updateIntent(i: number, intent: string) {
-    setItems((cur) =>
-      cur.map((item, j) => (i === j ? { ...item, intent, manualDescription: true } : item)),
-    )
+    setItems((cur) => cur.map((item, j) => (i === j ? { ...item, intent, manualDescription: true } : item)))
   }
 
   function move(i: number, d: number) {
@@ -336,6 +366,13 @@ function Editor({
   function commit(approved: boolean) {
     try {
       const activeItems = items.filter((item) => !item.disabled)
+      if (activeItems.some((item) => item.target?.role === 'drag'))
+        throw Error('拖动暂不支持自动回放，请删除或替换该步骤')
+      if (
+        draft.bundle !== '*' &&
+        activeItems.some(({ step }) => step.kind === 'switch' && step.app !== draft.bundle)
+      )
+        throw Error('单应用技能不能切换到其他应用')
       if (!activeItems.length) throw Error('至少保留 1 个启用步骤')
       const clean = validate(
         activeItems.map((x) => x.step),
@@ -346,7 +383,11 @@ function Editor({
       const semanticSteps: SemanticStep[] = activeItems.map((item, idx) => ({
         ...item,
         step: clean[idx],
-        intent: item.intent.trim() ? checkText(item.intent, 120) : describeSemanticStep(clean[idx], item.target, appLabel),
+        verifyButton: item.verifyButton?.trim() ? checkText(item.verifyButton, 80) : undefined,
+        intent:
+          item.manualDescription && item.intent.trim()
+            ? checkText(item.intent, 120)
+            : describeSemanticStep(clean[idx], item.target, appLabel),
         status: 'kept',
       }))
       const applications = skillApplications({ ...draft, versions }, clean)
@@ -420,9 +461,7 @@ function Editor({
                 <button
                   className="flat"
                   onClick={() =>
-                    setItems((cur) =>
-                      cur.map((x, j) => (i === j ? { ...x, disabled: !x.disabled } : x)),
-                    )
+                    setItems((cur) => cur.map((x, j) => (i === j ? { ...x, disabled: !x.disabled } : x)))
                   }
                 >
                   {item.disabled ? '启用' : '跳过'}
@@ -456,15 +495,34 @@ function Editor({
               onChange={(e) => updateIntent(i, e.target.value)}
             />
             {item.reason && <p className="step-tech">{item.reason}</p>}
-            <StepFields s={item.step} change={(next) => updateStep(i, next)} />
+            <details open={!draft.approved || item.step.kind === 'type' || item.manualDescription}>
+              <summary>
+                {item.step.kind === 'type' ? '输入文字' : stepTechnicalSummary(item.step, item.target)}
+              </summary>
+              <StepFields s={item.step} change={(next) => updateStep(i, next)} />
+              {(!windowsHost || item.verifyButton) && (
+                <label>
+                  执行后检查
+                  <input
+                    aria-label="结果控件名称"
+                    maxLength={80}
+                    placeholder="应出现的按钮或链接名称（可选）"
+                    value={item.verifyButton ?? ''}
+                    onChange={(e) =>
+                      setItems((cur) =>
+                        cur.map((x, j) => (i === j ? { ...x, verifyButton: e.target.value } : x)),
+                      )
+                    }
+                  />
+                </label>
+              )}
+            </details>
             {paramHint && (
               <div className="row">
                 <button
                   type="button"
                   className="quiet-link"
-                  onClick={() =>
-                    updateStep(i, { kind: 'type', text: `{{${paramHint.suggestedName}}}` })
-                  }
+                  onClick={() => updateStep(i, { kind: 'type', text: `{{${paramHint.suggestedName}}}` })}
                 >
                   转为参数 {`{{${paramHint.suggestedName}}}`}
                 </button>
@@ -474,7 +532,7 @@ function Editor({
         )
       })}
       <button
-        disabled={items.length >= 20}
+        disabled={items.length >= MAX_SKILL_STEPS}
         onClick={() =>
           setItems([
             ...items,
